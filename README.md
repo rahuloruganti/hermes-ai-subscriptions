@@ -2,6 +2,8 @@
 
 See every AI subscription you pay for and how much of it you have used, inside Hermes Desktop: a page with Overview, Usage and Plans tabs, plus a status-bar chip where you choose which subscriptions to keep.
 
+![The Plans tab with Claude and Nous Portal quota, and the status-bar picker open](assets/plans-and-picker.png)
+
 There are two editions in this repo.
 
 | | Catalog edition (`catalog/`) | Full edition (repo root) |
@@ -18,9 +20,28 @@ There are two editions in this repo.
 - **Usage** covers 7, 30 or 90 days across Hermes, Claude Code and the Grok CLI, per day, per model and per source, with a list-price estimate and measured tokens/second (per model, per day and overall).
 - **Click any day in the chart** for that day's breakdown: tokens, calls, cost, per-source split with the input/output/cache mix, the models that ran, and an hour-by-hour strip with the busiest hour.
 
+<details>
+<summary>More screenshots: usage and one day's breakdown</summary>
+
+![The Usage tab with the daily token chart and per-model table](assets/usage.png)
+
+![One day's breakdown with sources, models and the hour-by-hour strip](assets/day-breakdown.png)
+
+</details>
+
+_Captured dashboard views. Usage cost figures are list-price estimates, not invoices._
+
 ## Install
 
-Full edition (reads local logins, read this section first):
+The catalog edition is the one in the Hermes plugin catalog. It was accepted into the catalog in [NousResearch/hermes-agent#141121](https://github.com/NousResearch/hermes-agent/pull/141121), reads no credentials and makes no network calls.
+
+```
+hermes plugins install ai-subscriptions
+```
+
+Then enable it and reload desktop plugins.
+
+The full edition reads local logins, so read [What the full edition reads](#what-the-full-edition-reads) first.
 
 ```
 hermes plugins install rahuloruganti/hermes-ai-subscriptions
@@ -28,7 +49,7 @@ hermes plugins install rahuloruganti/hermes-ai-subscriptions
 
 Then enable it, restart Hermes once, and reload desktop plugins. After that, edits to `dashboard/core.py` reload on their own.
 
-The catalog edition is installed from the Hermes plugin catalog by name once listed (`hermes plugins install ai-subscriptions`).
+The catalog edition lives in `catalog/` and the full edition is the repo root. Only the catalog edition is listed in the Hermes plugin catalog. The full edition is installed from this repo and has not been submitted to the catalog.
 
 ## What the full edition reads
 
