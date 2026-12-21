@@ -144,12 +144,19 @@ async function loadPlans(refresh) {
   ])
   const stamp = new Date().toISOString()
   const plans = []
-  for (const row of (opts && opts.providers) || []) {
-    if (!row || !row.authenticated || row.is_user_defined || SKIP_PROVIDERS.has(row.slug)) continue
+  const providerRows = (opts && opts.providers) || []
+  // Since Hermes f486cf6 a Claude Code subscription plugin owns the Claude Code login, so the built-in
+  // `anthropic` row disappears; show the plugin's row (it reports /usage plan limits) as Claude instead.
+  const hasAnthropic = providerRows.some(r => r && r.slug === 'anthropic' && r.authenticated)
+  for (const row of providerRows) {
+    if (!row || !row.authenticated || row.is_user_defined) continue
+    const claudeStandIn = SKIP_PROVIDERS.has(row.slug) && !hasAnthropic
+    if (SKIP_PROVIDERS.has(row.slug) && !claudeStandIn) continue
+    const key = claudeStandIn ? 'anthropic' : row.slug
     const wp = row.slug === 'nous' ? windowPlan(row.plan_usage) : null
     const windows = wp ? wp.windows : ((row.usage && row.usage.windows) || []).map(w => ({ label: w.label, used_percent: w.used_percent, reset_at: w.resets_at }))
-    if (!windows.length && !KNOWN.has(row.slug)) continue
-    plans.push({ key: row.slug, name: NAMES[row.slug] || row.name || row.slug, account: null, plan: wp ? wp.plan : null, windows, details: wp ? wp.notes : [], sources: [], pool: [], live: windows.length > 0, stamp, stale: false, failed: false })
+    if (!windows.length && !KNOWN.has(key)) continue
+    plans.push({ key, name: NAMES[key] || row.name || row.slug, account: null, plan: wp ? wp.plan : null, windows, details: wp ? wp.notes : [], sources: [], pool: [], live: windows.length > 0, stamp, stale: false, failed: false })
   }
   if (bars && bars.available) {
     let nous = plans.find(p => p.key === 'nous')
