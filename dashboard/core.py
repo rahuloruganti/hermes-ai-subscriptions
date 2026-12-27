@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -135,7 +136,7 @@ def _pricing() -> dict:
     return _PRICES["data"]
 
 
-def _cost(model: str, i: float, o: float, cr: float, cw: float) -> float:
+def _cost(model: str, i: float, o: float, cr: float, cw: float) -> Optional[float]:
     prices = _pricing()
     entry = None
     for key in (model, "anthropic/" + model, "xai/" + model, model.split("/")[-1]):
@@ -143,8 +144,9 @@ def _cost(model: str, i: float, o: float, cr: float, cw: float) -> float:
         if isinstance(candidate, dict):
             entry = candidate
             break
+    # None, not 0: a model with no list price is unpriced, and must not read as free.
     if not entry:
-        return 0.0
+        return None
     in_c = _num(entry.get("input_cost_per_token"))
     out_c = _num(entry.get("output_cost_per_token"))
     cr_c = _num(entry.get("cache_read_input_token_cost")) or in_c
@@ -231,48 +233,148 @@ def _scan_hermes() -> list:
     return out
 
 
-def _scan_claude() -> list:
-    root = USER / ".claude" / "projects"
-    if not root.is_dir():
-        return []
-    best: dict = {}
-    for path in root.rglob("*.jsonl"):
-        try:
-            handle = open(path, encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        with handle:
-            for line in handle:
-                if '"usage"' not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
+# ── Claude Code session logs ────────────────────────────────────────────────
+# The logs total ~3 GB over ~900 files. Each file is read once into per-message calls and
+# timing samples, and the result is kept until the file's mtime or size changes. Only
+# per-file facts are cached: the cross-file rules and dollar costs are applied per request,
+# so a price-table change shows up without re-reading any log.
+
+_CLAUDE_FILES: dict = {}  # path -> ((st_mtime_ns, st_size), calls, timings)
+_CLAUDE_LOCK = threading.Lock()  # one scan at a time, so concurrent requests do not each read every log
+
+
+def _parse_claude_file(path: Path) -> Optional[tuple]:
+    """One pass over a session log. Returns (calls, timings), or None if it cannot be opened.
+
+    Two rules share the pass and do not overlap. The token rule takes any line with a
+    "usage" key whatever its type. The timing rule takes "user" lines as call boundaries and
+    assistant lines with usage as the blocks of a call.
+    """
+    try:
+        handle = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        # Usually the log was pruned after it was listed. Either way it cannot be read, so it is skipped.
+        return None
+    calls: dict = {}
+    timings: list = []
+    last_user = None
+    cur = None
+
+    def flush():
+        nonlocal cur
+        # An unfinished call (no stop_reason) still carries the message_start placeholder
+        # for output_tokens, so its rate would be meaningless. Anthropic documents this.
+        if cur and cur["done"] and cur["start"] and cur["start"] <= cur["first"]:
+            spent = cur["last"] - cur["start"]
+            if 0 < spent <= 600 and cur["out"] >= 20:
+                timings.append({"key": cur["key"], "src": "claude", "ts": cur["last"], "model": cur["model"],
+                                "out": cur["out"], "sec": spent})
+        cur = None
+
+    with handle:
+        for line in handle:
+            has_usage = '"usage"' in line
+            if not has_usage and '"type":"user"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if has_usage:
                 msg = obj.get("message")
-                if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
-                    continue
-                model = str(msg.get("model") or "")
-                if not model or model.startswith("<"):
-                    continue
-                ts = _ts(obj.get("timestamp"))
-                if ts is None:
-                    continue
-                u = msg["usage"]
-                i, o = _num(u.get("input_tokens")), _num(u.get("output_tokens"))
-                cr = _num(u.get("cache_read_input_tokens"))
-                cw = _num(u.get("cache_creation_input_tokens"))
-                details = u.get("output_tokens_details")
-                rs = _num(details.get("thinking_tokens")) if isinstance(details, dict) else 0.0
-                # message.id is unique per response; some Anthropic-compatible providers (and Claude Code's
-                # sub-agent paths) omit requestId, which would defeat a (id, requestId) key.
-                key = msg.get("id") or obj.get("uuid")
-                prev = best.get(key)
-                # One API call is logged once per content block; keep the final (largest) one.
-                if prev is None or o > prev["o"]:
-                    best[key] = _rec("claude", ts, model, "anthropic", 1, i, o, cr, cw, rs,
-                                     _cost(model, i, o, cr, cw), True)
-    return list(best.values())
+                if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                    model = str(msg.get("model") or "")
+                    ts = _ts(obj.get("timestamp")) if model and not model.startswith("<") else None
+                    if ts is not None:
+                        u = msg["usage"]
+                        # message.id is unique per response; some Anthropic-compatible providers (and Claude Code's
+                        # sub-agent paths) omit requestId, which would defeat a (id, requestId) key.
+                        key = msg.get("id") or obj.get("uuid")
+                        o = _num(u.get("output_tokens"))
+                        prev = calls.get(key)
+                        # One API call is logged once per content block; keep the final (largest) one.
+                        if prev is None or o > prev["o"]:
+                            details = u.get("output_tokens_details")
+                            calls[key] = {
+                                "key": key, "ts": ts, "model": model, "i": _num(u.get("input_tokens")), "o": o,
+                                "cr": _num(u.get("cache_read_input_tokens")),
+                                "cw": _num(u.get("cache_creation_input_tokens")),
+                                "rs": _num(details.get("thinking_tokens")) if isinstance(details, dict) else 0.0,
+                            }
+            stamp = _ts(obj.get("timestamp"))
+            if not stamp:
+                continue
+            kind = obj.get("type")
+            if kind == "user":
+                flush()
+                last_user = stamp
+                continue
+            msg = obj.get("message")
+            if kind != "assistant" or not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+                continue
+            model = str(msg.get("model") or "")
+            if not model or model.startswith("<"):
+                continue
+            key = msg.get("id") or obj.get("uuid")
+            tokens = _num(msg["usage"].get("output_tokens"))
+            if cur and cur["key"] == key:
+                cur["last"] = stamp
+                cur["out"] = max(cur["out"], tokens)
+                cur["done"] = cur["done"] or bool(msg.get("stop_reason"))
+            else:
+                flush()
+                cur = {"key": key, "model": model, "start": last_user, "first": stamp,
+                       "last": stamp, "out": tokens, "done": bool(msg.get("stop_reason"))}
+        flush()
+    return list(calls.values()), timings
+
+
+def _claude_files() -> list:
+    """(path, (signature, calls, timings)) for every session log, in rglob order.
+
+    A log is parsed again only when its mtime or size changed, and cache entries for logs
+    that no longer exist are dropped. The lock makes concurrent callers wait for one scan
+    instead of each reading the whole tree.
+    """
+    root = USER / ".claude" / "projects"
+    with _CLAUDE_LOCK:
+        if not root.is_dir():
+            _CLAUDE_FILES.clear()
+            return []
+        fresh: dict = {}
+        out: list = []
+        for path in root.rglob("*.jsonl"):
+            try:
+                st = path.stat()
+            except OSError:
+                # Claude Code prunes old sessions while this walk runs, so a log listed a moment ago
+                # can be gone. An unreadable log is skipped, as an unopenable one always was.
+                continue
+            sig = (st.st_mtime_ns, st.st_size)
+            entry = _CLAUDE_FILES.get(path)
+            if entry is None or entry[0] != sig:
+                parsed = _parse_claude_file(path)
+                if parsed is None:
+                    continue  # not cached: the next scan tries the file again
+                entry = (sig, parsed[0], parsed[1])
+            fresh[path] = entry
+            out.append((path, entry))
+        _CLAUDE_FILES.clear()
+        _CLAUDE_FILES.update(fresh)
+    return out
+
+
+def _scan_claude() -> list:
+    best: dict = {}
+    for _path, (_sig, calls, _timings) in _claude_files():
+        for call in calls:
+            prev = best.get(call["key"])
+            # Across files the largest output wins. An equal one from an earlier file keeps its place.
+            if prev is None or call["o"] > prev["o"]:
+                best[call["key"]] = call
+    return [_rec("claude", c["ts"], c["model"], "anthropic", 1, c["i"], c["o"], c["cr"], c["cw"], c["rs"],
+                 _cost(c["model"], c["i"], c["o"], c["cr"], c["cw"]), True)
+            for c in best.values()]
 
 
 def _scan_grok() -> list:
@@ -310,19 +412,26 @@ def _scan_grok() -> list:
     return out
 
 
-_RECS: dict = {"t": 0.0, "v": []}
+_RECS: dict = {"t": 0.0, "v": [], "errors": []}
+
+
+def _scan_error(source: str, kind: str, exc: BaseException) -> dict:
+    return {"source": source, "kind": kind, "error": (str(exc) or type(exc).__name__)[:160]}
 
 
 def _records() -> list:
     if time.time() - _RECS["t"] < 30 and _RECS["v"]:
         return _RECS["v"]
     records: list = []
-    for scan in (_scan_hermes, _scan_claude, _scan_grok):
+    errors: list = []
+    # Each source is isolated: one that fails is reported in scan_errors and the others still count.
+    # The catch is broad because these read files other tools write, which can fail in any way.
+    for source, scan in (("hermes", _scan_hermes), ("claude", _scan_claude), ("grok", _scan_grok)):
         try:
             records.extend(scan())
-        except Exception:
-            continue
-    _RECS["t"], _RECS["v"] = time.time(), records
+        except Exception as exc:
+            errors.append(_scan_error(source, "usage", exc))
+    _RECS["t"], _RECS["v"], _RECS["errors"] = time.time(), records, errors
     return records
 
 
@@ -371,81 +480,31 @@ def _speed_samples_claude() -> list:
     (about 96 vs 102 t/s). Calls under 20 output tokens are skipped, as they are
     mostly time-to-first-token, and so are gaps over 10 minutes.
     """
-    root = USER / ".claude" / "projects"
-    if not root.is_dir():
-        return []
     # Resumed sessions replay earlier history into a new file, so the same call can sit
     # in up to a dozen files, and the replays are re-stamped (about half of repeated
     # calls disagree on duration). Key on the message id like the token scan,
     # gather every copy, and below decide which calls are trustworthy.
     best: dict = {}
-    for path in root.rglob("*.jsonl"):
-        try:
-            handle = open(path, encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        with handle:
-            last_user = None
-            cur = None
-
-            def flush():
-                nonlocal cur
-                # An unfinished call (no stop_reason) still carries the message_start placeholder
-                # for output_tokens, so its rate would be meaningless. Anthropic documents this.
-                if cur and cur["done"] and cur["start"] and cur["start"] <= cur["first"]:
-                    spent = cur["last"] - cur["start"]
-                    if 0 < spent <= 600 and cur["out"] >= 20:
-                        best.setdefault(cur["key"], []).append(
-                            {"src": "claude", "ts": cur["last"], "model": cur["model"],
-                             "out": cur["out"], "sec": spent})
-                cur = None
-
-            for line in handle:
-                if '"type":"user"' not in line and '"usage"' not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                stamp = _ts(obj.get("timestamp"))
-                if not stamp:
-                    continue
-                kind = obj.get("type")
-                if kind == "user":
-                    flush()
-                    last_user = stamp
-                    continue
-                msg = obj.get("message")
-                if kind != "assistant" or not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
-                    continue
-                model = str(msg.get("model") or "")
-                if not model or model.startswith("<"):
-                    continue
-                # message.id is unique per response; some Anthropic-compatible providers (and Claude Code's
-                # sub-agent paths) omit requestId, which would defeat a (id, requestId) key.
-                key = msg.get("id") or obj.get("uuid")
-                tokens = _num(msg["usage"].get("output_tokens"))
-                if cur and cur["key"] == key:
-                    cur["last"] = stamp
-                    cur["out"] = max(cur["out"], tokens)
-                    cur["done"] = cur["done"] or bool(msg.get("stop_reason"))
-                else:
-                    flush()
-                    cur = {"key": key, "model": model, "start": last_user, "first": stamp,
-                           "last": stamp, "out": tokens, "done": bool(msg.get("stop_reason"))}
-            flush()
+    for _path, (_sig, _calls, timings) in _claude_files():
+        for sample in timings:
+            best.setdefault(sample["key"], []).append(sample)
     out: list = []
     for copies in best.values():
         if len(copies) == 1:
-            out.append(copies[0])
+            out.append(_speed_row(copies[0]))
             continue
         secs = sorted(c["sec"] for c in copies)
         median = secs[len(secs) // 2]
         # Copies that disagree on how long the call took can't all be right and none
         # can be told apart, so the call is left out rather than guessed.
         if (secs[-1] - secs[0]) <= 0.25 * median:
-            out.append(min(copies, key=lambda c: abs(c["sec"] - median)))
+            out.append(_speed_row(min(copies, key=lambda c: abs(c["sec"] - median))))
     return out
+
+
+def _speed_row(sample: dict) -> dict:
+    """A copy of a cached timing sample without its internal grouping key, so callers get a fresh dict."""
+    return {k: v for k, v in sample.items() if k != "key"}
 
 
 def _speed_samples_grok() -> list:
@@ -512,21 +571,23 @@ def _speed_samples_hermes() -> list:
     return out
 
 
-_SPEED: dict = {"t": 0.0, "v": []}
+_SPEED: dict = {"t": 0.0, "v": [], "errors": []}
 
 
 def _speed_samples() -> list:
-    """Timed samples from all sources, cached like _records(): the Claude scan
-    parses every line of every project log, which is ~1 s per call."""
+    """Timed samples from all sources, cached like _records(). The Claude pass is cached per
+    file, but combining the files still walks every call, so the 30 s cache is kept."""
     if time.time() - _SPEED["t"] < 30 and _SPEED["v"]:
         return _SPEED["v"]
     samples: list = []
-    for scan in (_speed_samples_claude, _speed_samples_grok, _speed_samples_hermes):
+    errors: list = []
+    for source, scan in (("claude", _speed_samples_claude), ("grok", _speed_samples_grok),
+                         ("hermes", _speed_samples_hermes)):
         try:
             samples.extend(scan())
-        except Exception:
-            continue
-    _SPEED["t"], _SPEED["v"] = time.time(), samples
+        except Exception as exc:
+            errors.append(_scan_error(source, "speed", exc))
+    _SPEED["t"], _SPEED["v"], _SPEED["errors"] = time.time(), samples, errors
     return samples
 
 
@@ -557,12 +618,26 @@ def _day_detail(detail: dict, by_model: dict, by_day: dict) -> dict:
     return out
 
 
+def _priced(r: dict) -> float:
+    """Dollar cost of a record; an unpriced record (cost None) contributes 0."""
+    return r["cost"] or 0.0
+
+
+def _unpriced(r: dict) -> bool:
+    """True when the record has no dollar figure. Hermes stores no cost for some calls, which it
+    writes as 0 against real tokens, so that also counts as unpriced rather than free."""
+    if r["cost"] is None:
+        return True
+    return r["src"] == "hermes" and r["cost"] == 0 and _tokens(r) > 0
+
+
 def _period(records: list, since: float) -> dict:
     sel = [r for r in records if r["ts"] >= since]
     return {
         "tokens": sum(_tokens(r) for r in sel),
-        "cost": sum(r["cost"] for r in sel),
+        "cost": sum(_priced(r) for r in sel),
         "requests": sum(r["req"] for r in sel),
+        "cache_read": sum(r["cr"] for r in sel),
     }
 
 
@@ -599,34 +674,39 @@ def usage(days: int = 30) -> dict:
     for r in window:
         cell = by_day.get(_local_day(r["ts"]))
         total = _tokens(r)
+        cost = _priced(r)
+        unpriced = r["req"] if _unpriced(r) else 0
         if cell is not None:
             c = cell["s"][r["src"]]
             c["tokens"] += total
-            c["cost"] += r["cost"]
+            c["cost"] += cost
             c["requests"] += r["req"]
             day = detail.setdefault(cell["date"], {"models": {}, "hours": [0.0] * 24, "sources": {}})
             day["hours"][time.localtime(r["ts"]).tm_hour] += total
             dm = day["models"].setdefault((r["src"], r["model"]), {
-                "model": r["model"], "src": r["src"], "tokens": 0.0, "requests": 0, "cost": 0.0})
+                "model": r["model"], "src": r["src"], "tokens": 0.0, "requests": 0, "cost": 0.0,
+                "unpriced_requests": 0})
             dm["tokens"] += total
             dm["requests"] += r["req"]
-            dm["cost"] += r["cost"]
+            dm["cost"] += cost
+            dm["unpriced_requests"] += unpriced
             ds = day["sources"].setdefault(r["src"], {
                 "id": r["src"], "label": SRC_LABELS[r["src"]], "tokens": 0.0, "requests": 0, "cost": 0.0,
                 "input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_write": 0.0})
             ds["tokens"] += total
             ds["requests"] += r["req"]
-            ds["cost"] += r["cost"]
+            ds["cost"] += cost
             ds["input"] += r["i"]
             ds["output"] += r["o"]
             ds["cache_read"] += r["cr"]
             ds["cache_write"] += r["cw"]
         m = models.setdefault((r["src"], r["model"]), {
             "model": r["model"], "src": r["src"], "provider": r["provider"],
-            "requests": 0, "tokens": 0.0, "cost": 0.0})
+            "requests": 0, "tokens": 0.0, "cost": 0.0, "unpriced_requests": 0})
         m["requests"] += r["req"]
         m["tokens"] += total
-        m["cost"] += r["cost"]
+        m["cost"] += cost
+        m["unpriced_requests"] += unpriced
         b = by_source[r["src"]]
         b["requests"] += r["req"]
         b["input"] += r["i"]
@@ -635,7 +715,7 @@ def usage(days: int = 30) -> dict:
         b["cache_write"] += r["cw"]
         b["reasoning"] += r["rs"]
         b["tokens"] += total
-        b["cost"] += r["cost"]
+        b["cost"] += cost
 
     coverage: dict = {}
     for s in SRC_LABELS:
@@ -645,6 +725,7 @@ def usage(days: int = 30) -> dict:
             "first": datetime.fromtimestamp(min(mine), tz=timezone.utc).isoformat() if mine else None,
             "last": datetime.fromtimestamp(max(mine), tz=timezone.utc).isoformat() if mine else None,
         }
+    seen_sources = {r["src"] for r in records}
     return {
         "days": days,
         "generated_at": _now_iso(),
@@ -658,8 +739,12 @@ def usage(days: int = 30) -> dict:
         "day_detail": _day_detail(detail, speed_day_model, speed_day),
         "by_model": [
             dict(row, speed=_speed_sum(speed_model.get((row["src"], row["model"]), [])))
-            for row in sorted(models.values(), key=lambda x: x["tokens"], reverse=True)[:40]
+            for row in sorted(models.values(), key=lambda x: x["tokens"], reverse=True)
         ],
+        # Any age, not just the window: a source that once had logs stays listed.
+        "active_sources": [s for s in SRC_LABELS if s in seen_sources],
+        # Failed scans, per source and kind. Errors ride with the 30 s caches, so they are reported until a scan succeeds.
+        "scan_errors": list(_RECS["errors"]) + list(_SPEED["errors"]),
         "speed": _speed_sum(samples),
         "by_source": list(by_source.values()),
         "coverage": coverage,
@@ -832,24 +917,29 @@ def _claude_token() -> str:
 CLAUDE_MIN_GAP = 60.0
 
 
-_CLAUDE_WINDOWS = (("five_hour", "5-hour session"), ("seven_day", "Weekly"),
-                   ("seven_day_opus", "Opus weekly"), ("seven_day_sonnet", "Sonnet weekly"))
+# (payload key, label, window length in seconds)
+_CLAUDE_WINDOWS = (("five_hour", "5-hour session", 18000), ("seven_day", "Weekly", 604800),
+                   ("seven_day_opus", "Opus weekly", 604800), ("seven_day_sonnet", "Sonnet weekly", 604800))
 
 
 def _claude_windows(payload: dict) -> list:
     """Windows from Anthropic's /api/oauth/usage payload. Kept local on purpose:
     the Hermes helper this mirrored is a private symbol that may move."""
     out: list = []
-    for key, label in _CLAUDE_WINDOWS:
+    # Anthropic does not document whether utilization is 0-1 or 0-100. One value well above 1
+    # settles it for the whole reply, so a real 1% is not shown as 100%.
+    percent = any(_num(payload[key].get("utilization")) > 2 for key, _, _ in _CLAUDE_WINDOWS
+                  if isinstance(payload.get(key), dict))
+    for key, label, length_s in _CLAUDE_WINDOWS:
         window = payload.get(key) if isinstance(payload.get(key), dict) else {}
         used = window.get("utilization")
         if used is None:
             continue
         used = _num(used)
-        if used <= 1:
+        if used <= 1 and not percent:
             used *= 100
         out.append({"label": label, "used_percent": used, "reset_at": _iso_from_ts(window.get("resets_at")),
-                    "detail": None})
+                    "detail": None, "length_s": length_s})
     return out
 
 
