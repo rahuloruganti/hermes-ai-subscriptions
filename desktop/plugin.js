@@ -18,6 +18,8 @@ const ROUTE = '/ai-subscriptions'
 const REFRESH_MS = 5 * 60 * 1000
 const LIVE_MS = 45 * 1000
 const USAGE_MS = 2 * 60 * 1000
+// The first read after a restart parses ~3 GB of logs, which can outlast the app's 30 s default.
+const USAGE_TIMEOUT_MS = 3 * 60 * 1000
 const HIDDEN_KEY = 'hidden_subs'
 const NARROW_PX = 560
 const RANGES = [7, 30, 90]
@@ -123,7 +125,7 @@ function staleAge(stamp) {
 const fmtTps = v => (v == null || !isFinite(v) ? null : (v >= 100 ? Math.round(v) : Math.round(v * 10) / 10) + ' t/s')
 const tone = used => (used == null ? 'var(--ui-stroke-secondary)' : used >= 85 ? 'var(--ui-red)' : used >= 60 ? 'var(--ui-yellow)' : 'var(--ui-green)')
 const clamp01 = x => Math.min(1, Math.max(0, x))
-const txt = x => (x == null || x === '' ? 'unknown error' : String(x))
+const txt = x => (x == null || x === '' ? 'unknown error' : String(x).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''))
 
 // Share of tokens that were cache reads, or null when it cannot be stated honestly.
 function cacheShare(period) {
@@ -488,7 +490,7 @@ function Skeletons({ text }) {
     text ? h('div', { style: S.muted }, text) : null)
 }
 
-const READING_LOGS = 'Reading Claude Code logs. The first read can take about 20 seconds.'
+const READING_LOGS = 'Reading Claude Code logs. The first read after a restart can take a minute or more.'
 
 function QuotaRow({ w, now = Date.now() }) {
   const used = Math.round(w.used_percent)
@@ -947,7 +949,7 @@ function OverviewTab({ view, usage, problems, subsLoading, usageLoading, onHide,
 function useSubData(range) {
   const subsQ = useQuery({ queryKey: [PLUGIN_ID, 'subs'], queryFn: () => apiCtx.rest('/subscriptions'), refetchInterval: REFRESH_MS, retry: 1 })
   const liveQ = useQuery({ queryKey: [PLUGIN_ID, 'live'], queryFn: () => apiCtx.rest('/refresh', { method: 'POST', timeoutMs: 45000 }), refetchInterval: LIVE_MS, retry: 1 })
-  const usageQ = useQuery({ queryKey: [PLUGIN_ID, 'usage', range], queryFn: () => apiCtx.rest('/usage?days=' + range), refetchInterval: USAGE_MS, retry: 1 })
+  const usageQ = useQuery({ queryKey: [PLUGIN_ID, 'usage', range], queryFn: () => apiCtx.rest('/usage?days=' + range, { timeoutMs: USAGE_TIMEOUT_MS }), refetchInterval: USAGE_MS, retry: 1 })
   const hidden = useValue($hidden)
   const lastUsage = useRef(null)
   if (usageQ.data) lastUsage.current = usageQ.data

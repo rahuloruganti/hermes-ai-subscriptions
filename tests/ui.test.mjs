@@ -602,6 +602,14 @@ describe('render', { skip: RENDER_SKIP }, () => {
     assert.match(html, /Could not read Claude Code usage logs: permission denied reading session logs\./)
   })
 
+  test('usage read: outlives the app default 30 s limit, and errors drop the IPC prefix', () => {
+    assert.match(SRC, /'\/usage\?days=' \+ range, \{ timeoutMs: USAGE_TIMEOUT_MS \}/)
+    const q = { isError: false, data: null }
+    const usageQ = { isError: true, error: new Error("Error invoking remote method 'hermes:api': Error: Timed out") }
+    const [p] = L.plugin.__test.buildPageModel({ subsQ: q, liveQ: q, usageQ, usage: null, staleBackend: false, hidden: new Set() }).problems
+    assert.equal(p.text, 'Usage read failed: Timed out.')
+  })
+
   test('buildProblems: a hidden provider reports no problem', () => {
     const ok = { isError: false, data: null }
     const liveQ = { isError: false, data: { snapshots: [], errors: [{ provider: 'copilot', error: 'timeout' }] } }
@@ -690,10 +698,10 @@ describe('render', { skip: RENDER_SKIP }, () => {
     const queries = { subs: { isLoading: true }, live: { isLoading: true }, 'usage:30': { isLoading: true }, 'usage:7': { isLoading: true } }
     const over = mount({ queries }).page()
     assert.match(over, /Checking subscriptions\.\.\./)
-    assert.match(over, /Reading Claude Code logs\. The first read can take about 20 seconds\./)
+    assert.match(over, /Reading Claude Code logs\. The first read after a restart can take a minute or more\./)
     assert.match(over, /data-slot="skeleton"/)
     const usage = mount({ queries, store: { tab: 'usage' } }).page()
-    assert.match(usage, /Reading Claude Code logs\. The first read can take about 20 seconds\./)
+    assert.match(usage, /Reading Claude Code logs\. The first read after a restart can take a minute or more\./)
   })
 
   test('every failed query shows its message', () => {
