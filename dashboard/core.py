@@ -25,7 +25,7 @@ from typing import Any, Optional
 
 USER = Path.home()
 
-SRC_LABELS = {"hermes": "Hermes", "claude": "Claude Code", "grok": "Grok CLI"}
+SRC_LABELS = {"hermes": "Hermes", "claude": "Claude Code", "codex": "Codex", "grok": "Grok CLI"}
 ALIASES = {"grok": "xai-oauth", "xai": "xai-oauth", "claude": "anthropic"}
 NAMES = {
     "nous": "Nous Portal",
@@ -33,6 +33,7 @@ NAMES = {
     "xai-oauth": "Grok (xAI)",
     "copilot": "GitHub Copilot",
     "openai-codex": "OpenAI Codex",
+    "antigravity": "Antigravity",
     "gemini": "Google Gemini",
     "openrouter": "OpenRouter",
 }
@@ -154,7 +155,7 @@ def _cost(model: str, i: float, o: float, cr: float, cw: float) -> Optional[floa
     return i * in_c + o * out_c + cr * cr_c + cw * cw_c
 
 
-# ── Usage scan: Hermes + Claude Code + Grok CLI ─────────────────────────────
+# ── Usage scan: Hermes + Claude Code + Codex + Grok CLI ─────────────────────
 
 
 def _rec(src, ts, model, provider, req, i, o, cr, cw, rs, cost, est):
@@ -330,37 +331,38 @@ def _parse_claude_file(path: Path) -> Optional[tuple]:
 
 
 def _claude_files() -> list:
-    """(path, (signature, calls, timings)) for every session log, in rglob order.
+    """(path, (signature, calls, timings)) for every session log, in rglob order."""
+    return _parsed_logs([USER / ".claude" / "projects"], _CLAUDE_FILES, _CLAUDE_LOCK, _parse_claude_file)
+
+
+def _parsed_logs(roots: list, cache: dict, lock: Any, parse: Any) -> list:
+    """(path, (signature, *parsed)) for every *.jsonl under roots.
 
     A log is parsed again only when its mtime or size changed, and cache entries for logs
     that no longer exist are dropped. The lock makes concurrent callers wait for one scan
     instead of each reading the whole tree.
     """
-    root = USER / ".claude" / "projects"
-    with _CLAUDE_LOCK:
-        if not root.is_dir():
-            _CLAUDE_FILES.clear()
-            return []
+    with lock:
         fresh: dict = {}
         out: list = []
-        for path in root.rglob("*.jsonl"):
+        for path in (p for root in roots if root.is_dir() for p in root.rglob("*.jsonl")):
             try:
                 st = path.stat()
             except OSError:
-                # Claude Code prunes old sessions while this walk runs, so a log listed a moment ago
+                # Old sessions are pruned while this walk runs, so a log listed a moment ago
                 # can be gone. An unreadable log is skipped, as an unopenable one always was.
                 continue
             sig = (st.st_mtime_ns, st.st_size)
-            entry = _CLAUDE_FILES.get(path)
+            entry = cache.get(path)
             if entry is None or entry[0] != sig:
-                parsed = _parse_claude_file(path)
+                parsed = parse(path)
                 if parsed is None:
                     continue  # not cached: the next scan tries the file again
-                entry = (sig, parsed[0], parsed[1])
+                entry = (sig, *parsed)
             fresh[path] = entry
             out.append((path, entry))
-        _CLAUDE_FILES.clear()
-        _CLAUDE_FILES.update(fresh)
+        cache.clear()
+        cache.update(fresh)
     return out
 
 
@@ -375,6 +377,59 @@ def _scan_claude() -> list:
     return [_rec("claude", c["ts"], c["model"], "anthropic", 1, c["i"], c["o"], c["cr"], c["cw"], c["rs"],
                  _cost(c["model"], c["i"], c["o"], c["cr"], c["cw"]), True)
             for c in best.values()]
+
+
+_CODEX_FILES: dict = {}
+_CODEX_LOCK = threading.Lock()
+
+
+def _parse_codex_file(path: Path) -> Optional[tuple]:
+    """One pass over a Codex session log. Returns (calls,), or None if it cannot be opened."""
+    try:
+        handle = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    calls: list = []
+    model = ""
+    seen_total = None
+    with handle:
+        for line in handle:
+            if '"token_count"' not in line and '"turn_context"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if obj.get("type") == "turn_context":
+                model = str(payload.get("model") or model)
+                continue
+            info, ts = payload.get("info"), _ts(obj.get("timestamp"))
+            if payload.get("type") != "token_count" or not isinstance(info, dict) or ts is None:
+                continue
+            # Codex repeats the event when only the rate limits changed; the running total then stays put.
+            # The total itself is not summed: a resumed session starts from its parent's.
+            total = (info.get("total_token_usage") or {}).get("total_tokens")
+            if total == seen_total:
+                continue
+            seen_total = total
+            last = info.get("last_token_usage") or {}
+            cr, cw = _num(last.get("cached_input_tokens")), _num(last.get("cache_write_input_tokens"))
+            calls.append({"ts": ts, "model": model, "i": max(_num(last.get("input_tokens")) - cr - cw, 0.0),
+                          "o": _num(last.get("output_tokens")), "cr": cr, "cw": cw,
+                          "rs": _num(last.get("reasoning_output_tokens"))})
+    return (calls,)
+
+
+def _scan_codex() -> list:
+    """Codex CLI, Codex Desktop and tools that drive Codex (such as T3 Code) share these logs."""
+    roots = [USER / ".codex" / "sessions", USER / ".codex" / "archived_sessions"]
+    return [_rec("codex", c["ts"], c["model"], "openai-codex", 1, c["i"], c["o"], c["cr"], c["cw"], c["rs"],
+                 _cost(c["model"], c["i"], c["o"], c["cr"], c["cw"]), True)
+            for _path, (_sig, calls) in _parsed_logs(roots, _CODEX_FILES, _CODEX_LOCK, _parse_codex_file)
+            for c in calls]
 
 
 def _scan_grok() -> list:
@@ -426,7 +481,8 @@ def _records() -> list:
     errors: list = []
     # Each source is isolated: one that fails is reported in scan_errors and the others still count.
     # The catch is broad because these read files other tools write, which can fail in any way.
-    for source, scan in (("hermes", _scan_hermes), ("claude", _scan_claude), ("grok", _scan_grok)):
+    for source, scan in (("hermes", _scan_hermes), ("claude", _scan_claude), ("codex", _scan_codex),
+                         ("grok", _scan_grok)):
         try:
             records.extend(scan())
         except Exception as exc:
@@ -592,12 +648,8 @@ def _speed_samples() -> list:
 
 
 def _not_tracked() -> list:
-    """Tools on this PC whose usage cannot be counted, derived from what is
-    installed rather than hardcoded."""
-    out = [{"name": "Gemini / Antigravity", "why": "writes no token counts to disk"}]
-    if (USER / ".codex").is_dir():
-        out.append({"name": "OpenAI Codex CLI", "why": "writes no per-call token counts to disk"})
-    return out
+    """Tools on this PC whose tokens cannot be counted."""
+    return [{"name": "Gemini / Antigravity", "why": "keeps no readable token counts on disk"}]
 
 
 def _day_detail(detail: dict, by_model: dict, by_day: dict) -> dict:
@@ -811,6 +863,11 @@ def subscriptions() -> dict:
         first = next(iter(grok_auth.values()), None)
         if isinstance(first, dict):
             s["account"] = first.get("email") or s["account"]
+
+    if (USER / ".codex" / "auth.json").is_file():
+        slot("openai-codex")["sources"].append("Codex login")
+    if _agy():
+        slot("antigravity")["sources"].append("Antigravity CLI")
 
     quota = _json(h / "quota_cache.json") or {}
     cached_at = quota.get("fetched_at") if isinstance(quota, dict) else None
@@ -1060,6 +1117,81 @@ def _fetch_xai(auth: dict) -> dict:
     return _snap("xai-oauth", None, windows, details)
 
 
+_WINDOW_LABELS = {18000: "5-hour session", 604800: "Weekly"}
+
+
+def _codex_token(auth: dict) -> str:
+    """Hermes's Codex login, or Codex's own when that one has expired. Read-only, never refreshed."""
+    hermes = (auth.get("providers") or {}).get("openai-codex") or {}
+    for login in (hermes, _json(USER / ".codex" / "auth.json") or {}):
+        token = str((login.get("tokens") or {}).get("access_token") or "").strip()
+        if token and _num(_claims(token).get("exp")) > time.time():
+            return token
+    raise RuntimeError("Codex login missing or expired; open Codex once and it refreshes itself")
+
+
+def _fetch_codex(auth: dict) -> dict:
+    token = _codex_token(auth)
+    account = (_claims(token).get("https://api.openai.com/auth") or {}).get("chatgpt_account_id") or ""
+    data = _get_json("https://chatgpt.com/backend-api/wham/usage", {
+        "Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account, "Accept": "application/json",
+        "User-Agent": "codex_cli_rs/0.0.0"}, timeout=15.0)
+    limits = data.get("rate_limit") or {}
+    windows: list = []
+    for key in ("primary_window", "secondary_window"):
+        w = limits.get(key)
+        if not isinstance(w, dict) or w.get("used_percent") is None:
+            continue
+        length = int(_num(w.get("limit_window_seconds")))
+        # Labelled by length: when only the weekly limit applies, it arrives as the primary window.
+        windows.append({"label": _WINDOW_LABELS.get(length, "Window"), "used_percent": _num(w["used_percent"]),
+                        "reset_at": _iso_from_ts(w.get("reset_at")), "detail": None, "length_s": length or None})
+    reached = (data.get("rate_limit_reached_type") or {}).get("type")
+    details = ["workspace is out of credits"] if reached == "workspace_owner_credits_depleted" else []
+    return _snap("openai-codex", str(data.get("plan_type") or "").replace("_", " ").title() or None, windows, details)
+
+
+# Each check starts the full Antigravity CLI for a few seconds, so it runs less often than the other polls.
+ANTIGRAVITY_MIN_GAP = 300.0
+_AGY_GROUPS = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}
+_AGY_WINDOWS = {"5h": ("5-hour", 18000), "weekly": ("weekly", 604800)}
+
+
+def _agy() -> Optional[str]:
+    # The app's PATH can predate the install, so the default location is checked too.
+    default = Path(os.environ.get("LOCALAPPDATA") or USER) / "agy" / "bin" / "agy.exe"
+    return shutil.which("agy") or (str(default) if default.is_file() else None)
+
+
+def _antigravity_windows(payload: dict) -> list:
+    out: list = []
+    for group in ((payload.get("command") or {}).get("data") or {}).get("groups") or []:
+        for b in group.get("buckets") or []:
+            left, reset = b.get("remaining_fraction"), b.get("reset_time")
+            if left is None and not reset:
+                continue
+            name, length = _AGY_WINDOWS.get(b.get("window"), (str(b.get("window") or ""), None))
+            # Antigravity leaves out fields that are zero, so a spent limit has a reset time and no fraction.
+            out.append({"label": f"{_AGY_GROUPS.get(group.get('name'), group.get('name'))} {name}".strip(),
+                        "used_percent": (1 - _num(left)) * 100, "reset_at": _iso_from_ts(reset),
+                        "detail": None, "length_s": length})
+    return out
+
+
+def _fetch_antigravity(force: bool) -> dict:
+    last = (_load_state().get("snaps") or {}).get("antigravity")
+    if last and not force and time.time() - (_ts(last.get("fetched_at")) or 0) < ANTIGRAVITY_MIN_GAP:
+        return dict(last)
+    run = subprocess.run([_agy(), "usage", "--json"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                         errors="replace", timeout=25, creationflags=0x08000000 if os.name == "nt" else 0)
+    if run.returncode:
+        raise RuntimeError("agy usage failed: " + (run.stderr.strip() or f"exit code {run.returncode}"))
+    windows = _antigravity_windows(json.loads(run.stdout))
+    if not windows:
+        raise RuntimeError("agy usage returned no limits")
+    return _snap("antigravity", None, windows, [])
+
+
 def _fetch_copilot(auth: dict) -> dict:
     gh = shutil.which("gh")
     if not gh:
@@ -1220,10 +1352,11 @@ def refresh(force: bool = False) -> dict:
     auth = _json(home() / "auth.json") or {}
     inventory = subscriptions()["providers"]
     jobs = {"anthropic": _fetch_anthropic, "xai-oauth": _fetch_xai,
-            "copilot": _fetch_copilot, "nous": _fetch_nous}
+            "copilot": _fetch_copilot, "nous": _fetch_nous, "openai-codex": _fetch_codex,
+            "antigravity": lambda _auth: _fetch_antigravity(force)}
     snapshots: list = []
     errors: list = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         futures = {p: pool.submit(fn, auth) for p, fn in jobs.items() if p in inventory}
         for provider, future in futures.items():
             try:

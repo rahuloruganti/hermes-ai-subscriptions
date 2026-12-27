@@ -9,9 +9,9 @@ There are two editions in this repo.
 | | Catalog edition (`catalog/`) | Full edition (repo root) |
 | --- | --- | --- |
 | Quota source | Hermes's own RPCs | Direct provider calls |
-| Providers with quota | whatever Hermes reports (Claude, Nous Plan credits) | Claude, Grok, Nous, Copilot |
+| Providers with quota | whatever Hermes reports (Claude, Nous Plan credits) | Claude, Codex, Antigravity, Grok, Nous, Copilot |
 | Reads credentials | no | yes (see below) |
-| Token usage (Hermes, Claude Code, Grok CLI) | yes | yes |
+| Token usage | Hermes, Claude Code, Grok CLI | also Codex |
 | Status-bar picker, tabs | yes | yes |
 
 ## What it does
@@ -58,13 +58,15 @@ Everything is read-only. Tokens are used for outbound usage calls only and are n
 - `<HERMES_HOME>/auth.json`: which providers you are signed in to, and the OAuth token used for the xAI and Nous usage calls.
 - `~/.claude/.credentials.json`: Claude Code's token for Anthropic's usage endpoint. Never written or refreshed.
 - `~/.claude.json`, `~/.grok/auth.json`: your account email and plan label.
+- `~/.codex/auth.json`: Codex's token, used for its usage endpoint when the Hermes login has expired. Never written or refreshed.
+- `agy usage --json`: Antigravity's own quota command, run at most every five minutes unless you press Refresh. No credentials are read.
 - `gh auth token`: the GitHub CLI token for Copilot's premium request count.
-- Token counts only, from `state.db`, `~/.claude/projects`, `~/.grok/logs`, and `~/.tokentracker/cache/pricing.json`.
+- Token counts only, from `state.db`, `~/.claude/projects`, `~/.codex/sessions`, `~/.codex/archived_sessions`, `~/.grok/logs`, and `~/.tokentracker/cache/pricing.json`.
 - One observer hook, `post_api_request`: after each Hermes model call it appends one line to `$HERMES_HOME/plugin-data/ai-subscriptions/api_speed.jsonl` holding the end time, model, output tokens, duration and time to first chunk. Numbers only. This is what lets the dashboard show a measured tokens/second rate for Hermes' own models; it starts from the first call after a restart and is not backfilled. The file rotates at 5 MB.
-- Calls: `api.anthropic.com/api/oauth/usage` (paced to one a minute, rate limits honoured across restarts), `cli-chat-proxy.grok.com/v1/billing`, the Nous portal billing endpoint, `api.github.com/copilot_internal/user`.
+- Calls: `api.anthropic.com/api/oauth/usage` (paced to one a minute, rate limits honoured across restarts), `chatgpt.com/backend-api/wham/usage`, `cli-chat-proxy.grok.com/v1/billing`, the Nous portal billing endpoint, `api.github.com/copilot_internal/user`.
 
 The last good reading of each provider is saved to `<HERMES_HOME>/plugin-data/ai-subscriptions/state.json` and shown labelled with its age, never as live.
 
 ## Limits
 
-Dollar figures are list-price estimates. Gemini and Antigravity keep no token counts on disk. The Copilot endpoint is internal and may change.
+Dollar figures are list-price estimates. Gemini and Antigravity keep no readable token counts on disk. The Copilot endpoint is internal and may change.

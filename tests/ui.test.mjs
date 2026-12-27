@@ -616,6 +616,11 @@ describe('render', { skip: RENDER_SKIP }, () => {
     assert.deepEqual(P.legendIds(days), ['claude'])
   })
 
+  test('headlineOf: keeps model names in a window label', () => {
+    const t = { short: 'Antigravity', label: 'Gemini weekly', used: 18, reset_at: null }
+    assert.equal(L.plugin.__test.headlineOf({ tightest: t, expired: [] }), 'Antigravity Gemini weekly is the tightest: 18% used')
+  })
+
   test('buildProblems: a hidden provider reports no problem', () => {
     const ok = { isError: false, data: null }
     const liveQ = { isError: false, data: { snapshots: [], errors: [{ provider: 'copilot', error: 'timeout' }] } }

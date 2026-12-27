@@ -6,8 +6,8 @@
  * one view model (buildView), so they cannot disagree about what is current.
  *
  * Backend (plugins/ai-subscriptions/dashboard): GET /subscriptions, GET
- * /usage?days=N, POST /refresh. Token usage covers Hermes, Claude Code and the
- * Grok CLI. Everything is read-only and theme-variable styled.
+ * /usage?days=N, POST /refresh. Token usage covers Hermes, Claude Code,
+ * Codex and the Grok CLI. Everything is read-only and theme-variable styled.
  */
 import * as sdk from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -40,6 +40,7 @@ const $hidden = atom(new Set())
 const SOURCES = [
   { id: 'hermes', label: 'Hermes', color: 'var(--ui-blue)' },
   { id: 'claude', label: 'Claude Code', color: 'var(--ui-orange)' },
+  { id: 'codex', label: 'Codex', color: 'var(--ui-cyan)' },
   { id: 'grok', label: 'Grok CLI', color: 'var(--ui-purple)' }
 ]
 const SRC = Object.fromEntries(SOURCES.map(s => [s.id, s]))
@@ -50,7 +51,8 @@ const NAMES = {
   anthropic: 'Claude',
   'xai-oauth': 'Grok (xAI)',
   copilot: 'GitHub Copilot',
-  'openai-codex': 'OpenAI Codex'
+  'openai-codex': 'OpenAI Codex',
+  antigravity: 'Antigravity'
 }
 const SHORT = { anthropic: 'Claude', 'xai-oauth': 'Grok', nous: 'Nous', copilot: 'Copilot', 'openai-codex': 'Codex' }
 
@@ -309,7 +311,8 @@ function headlineOf(view, loading) {
     return view.expired.length ? 'No current quota reading.' : 'No quota data yet.'
   }
   const pct = Math.round(t.used)
-  const label = String(t.label).toLowerCase()
+  // One-word labels are plain periods; longer ones can carry names such as Gemini.
+  const label = t.label.includes(' ') ? t.label : t.label.toLowerCase()
   const reset = fmtReset(t.reset_at)
   const tail = reset ? ', ' + reset : ''
   if (pct >= 100) return t.short + ' ' + label + ' is used up' + tail
@@ -795,6 +798,7 @@ function countNotes(data, active) {
   const notes = ['Speed is output tokens over the model time each tool records.']
   if (active.includes('hermes')) notes.push("Hermes calls are timed by this plugin's own hook, which starts recording from the first call after a restart.")
   if (active.includes('claude')) notes.push('Claude Code is timed per call from its session log.')
+  if (active.includes('codex')) notes.push('Codex records no call times, so it has no speed.')
   if (active.includes('grok')) notes.push('Grok CLI logs every call.')
   const cov = data.coverage || {}
   if (active.length) {
