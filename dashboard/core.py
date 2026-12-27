@@ -336,11 +336,10 @@ def _local_day(ts: float) -> str:
 
 
 # ── Generation speed (output tokens per second of measured model time) ──────
-# Only sources that record timing contribute. Grok logs every call, Claude Code is
-# timed per finished call from its session log (a call counts once however many
-# resumed sessions replay it), and Hermes is timed by this plugin's own
-# post_api_request hook (plugin-data/ai-subscriptions/api_speed.jsonl). A provider
-# with no timing is left untimed rather than estimated.
+# Only sources that record timing contribute. Grok logs every call, Claude Code
+# logs a turn summary, and Hermes is timed by this plugin's own post_api_request
+# hook (plugin-data/ai-subscriptions/api_speed.jsonl). A provider with no timing
+# is left untimed rather than estimated.
 
 
 MIN_SPEED_CALLS = 3
@@ -513,8 +512,31 @@ def _speed_samples_hermes() -> list:
     return out
 
 
+_SPEED: dict = {"t": 0.0, "v": []}
+
+
 def _speed_samples() -> list:
-    return _speed_samples_claude() + _speed_samples_grok() + _speed_samples_hermes()
+    """Timed samples from all sources, cached like _records(): the Claude scan
+    parses every line of every project log, which is ~1 s per call."""
+    if time.time() - _SPEED["t"] < 30 and _SPEED["v"]:
+        return _SPEED["v"]
+    samples: list = []
+    for scan in (_speed_samples_claude, _speed_samples_grok, _speed_samples_hermes):
+        try:
+            samples.extend(scan())
+        except Exception:
+            continue
+    _SPEED["t"], _SPEED["v"] = time.time(), samples
+    return samples
+
+
+def _not_tracked() -> list:
+    """Tools on this PC whose usage cannot be counted, derived from what is
+    installed rather than hardcoded."""
+    out = [{"name": "Gemini / Antigravity", "why": "writes no token counts to disk"}]
+    if (USER / ".codex").is_dir():
+        out.append({"name": "OpenAI Codex CLI", "why": "writes no per-call token counts to disk"})
+    return out
 
 
 def _day_detail(detail: dict, by_model: dict, by_day: dict) -> dict:
@@ -641,10 +663,10 @@ def usage(days: int = 30) -> dict:
         "speed": _speed_sum(samples),
         "by_source": list(by_source.values()),
         "coverage": coverage,
-        "not_tracked": [
-            {"name": "Gemini / Antigravity", "why": "writes no token counts to disk"},
-            {"name": "OpenAI Codex", "why": "signed out on this PC (removed)"},
-        ],
+        "not_tracked": _not_tracked(),
+        # False when the TokenTracker price table is missing: Claude and Grok dollar
+        # estimates are then 0 and the UI must say so instead of showing "$0".
+        "priced": bool(_pricing()),
     }
 
 
@@ -810,9 +832,28 @@ def _claude_token() -> str:
 CLAUDE_MIN_GAP = 60.0
 
 
-def _fetch_anthropic(auth: dict) -> dict:
-    from agent.account_usage import _usage_windows
+_CLAUDE_WINDOWS = (("five_hour", "5-hour session"), ("seven_day", "Weekly"),
+                   ("seven_day_opus", "Opus weekly"), ("seven_day_sonnet", "Sonnet weekly"))
 
+
+def _claude_windows(payload: dict) -> list:
+    """Windows from Anthropic's /api/oauth/usage payload. Kept local on purpose:
+    the Hermes helper this mirrored is a private symbol that may move."""
+    out: list = []
+    for key, label in _CLAUDE_WINDOWS:
+        window = payload.get(key) if isinstance(payload.get(key), dict) else {}
+        used = window.get("utilization")
+        if used is None:
+            continue
+        used = _num(used)
+        if used <= 1:
+            used *= 100
+        out.append({"label": label, "used_percent": used, "reset_at": _iso_from_ts(window.get("resets_at")),
+                    "detail": None})
+    return out
+
+
+def _fetch_anthropic(auth: dict) -> dict:
     state = _load_state()
     gate = state.get("claude_gate") or {}
     now = time.time()
@@ -849,14 +890,7 @@ def _fetch_anthropic(auth: dict) -> dict:
                 return cached
             raise RuntimeError(f"Anthropic rate limit, retrying in {retry}s")
         raise
-    wins = _usage_windows(
-        payload, (("five_hour", "5-hour session"), ("seven_day", "Weekly"), ("seven_day_opus", "Opus weekly"),
-                  ("seven_day_sonnet", "Sonnet weekly")), "utilization", "resets_at", fraction=True,
-        model_scoped={"seven_day_opus", "seven_day_sonnet"})
-    windows = [{
-        "label": w.label, "used_percent": w.used_percent,
-        "reset_at": w.reset_at.isoformat() if hasattr(w.reset_at, "isoformat") else None,
-        "detail": w.detail} for w in wins]
+    windows = _claude_windows(payload if isinstance(payload, dict) else {})
     if not windows:
         raise RuntimeError("Claude usage API returned no windows")
     details: list = []
