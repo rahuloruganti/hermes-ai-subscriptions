@@ -75,7 +75,7 @@ async function loadPlugin() {
   const withExport = copy + `
 export const __test = {
   providerState, currentWindows, elapsedShare, buildView, chipModel, headlineOf, costCell,
-  staleLine, countNotes, buildUsageView, mergePlans, buildPageModel, buildProblems, $hidden,
+  legendIds, staleLine, countNotes, buildUsageView, mergePlans, buildPageModel, buildProblems, $hidden,
   UsageTab, OverviewTab, Chip, Page, cacheShare, expiredText, fmtReset
 }
 `
@@ -608,6 +608,12 @@ describe('render', { skip: RENDER_SKIP }, () => {
     const usageQ = { isError: true, error: new Error("Error invoking remote method 'hermes:api': Error: Timed out") }
     const [p] = L.plugin.__test.buildPageModel({ subsQ: q, liveQ: q, usageQ, usage: null, staleBackend: false, hidden: new Set() }).problems
     assert.equal(p.text, 'Usage read failed: Timed out.')
+  })
+
+  test('Usage: the chart legend leaves out a source with no tokens', () => {
+    const P = L.plugin.__test
+    const days = [{ date: '2026-12-01', tokens: 5, cost: 0, parts: [{ id: 'claude', tokens: 5 }, { id: 'grok', tokens: 0 }] }]
+    assert.deepEqual(P.legendIds(days), ['claude'])
   })
 
   test('buildProblems: a hidden provider reports no problem', () => {

@@ -545,19 +545,16 @@ function localDateStr(d = new Date()) {
   return String(d.getFullYear()).padStart(4, '0') + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
 }
 
+// Sources that have tokens in the range, in SOURCES order.
+const legendIds = days => SOURCES.map(s => s.id).filter(id => days.some(d => (d.parts || []).some(p => p.id === id && p.tokens > 0)))
+
 function StackChart({ days, selected, onPick }) {
   const max = Math.max(1, ...days.map(d => d.tokens))
   const today = localDateStr(new Date())
   const selectedIdx = days.findIndex(d => d.date === selected)
   const tabStop = selectedIdx >= 0 ? selectedIdx : days.length - 1
 
-  const ids = []
-  days.forEach(d => (d.parts || []).forEach(p => { if (!ids.includes(p.id)) ids.push(p.id) }))
-  const rank = id => {
-    const i = SOURCES.findIndex(s => s.id === id)
-    return i < 0 ? SOURCES.length : i
-  }
-  ids.sort((a, b) => rank(a) - rank(b))
+  const ids = legendIds(days)
 
   const totalOf = id => days.reduce((sum, d) => sum + (d.parts || [])
     .filter(p => p.id === id)
