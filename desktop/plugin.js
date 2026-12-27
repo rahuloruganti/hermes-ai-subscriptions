@@ -439,7 +439,7 @@ const S = {
   blockName: { fontSize: 13, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   rows: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 },
   qrow: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
-  qlabel: { width: 104, flexShrink: 1, minWidth: 0, fontSize: 12, color: SECONDARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  qlabel: { width: 124, flexShrink: 1, minWidth: 0, fontSize: 12, color: SECONDARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   qpct: { width: 40, flexShrink: 0, textAlign: 'right', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
   qreset: { width: 92, flexShrink: 0, textAlign: 'right', fontSize: 11, color: TERTIARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   figures: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 12 },
