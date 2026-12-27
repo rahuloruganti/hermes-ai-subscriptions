@@ -1,6 +1,6 @@
 # Hermes AI Subscriptions
 
-See every AI subscription you pay for and how much of it you have used, inside Hermes Desktop: a page with Overview, Usage and Plans tabs, plus a status-bar chip where you choose which subscriptions to keep.
+See every AI subscription you pay for and how much of it you have used, inside Hermes Desktop: a page for quota and token usage, plus a status-bar chip where you choose which subscriptions to keep.
 
 ![The Plans tab with Claude and Nous Portal quota, and the status-bar picker open](assets/plans-and-picker.png)
 
@@ -16,7 +16,7 @@ There are two editions in this repo.
 
 ## What it does
 
-- A page with **Overview**, **Usage** and **Plans** tabs, and a status-bar chip whose popover lets you pick which subscriptions stay in the status bar.
+- Full edition: **Overview** leads with the tightest quota, and a mark on Claude's bars shows how much of the window has passed. Providers can be hidden. The status-bar popover shows quota first and keeps its settings folded away. The screenshots here still show the catalog edition's three-tab layout (**Overview**, **Usage**, **Plans**).
 - **Usage** covers 7, 30 or 90 days across Hermes, Claude Code and the Grok CLI, per day, per model and per source, with a list-price estimate and measured tokens/second (per model, per day and overall).
 - **Click any day in the chart** for that day's breakdown: tokens, calls, cost, per-source split with the input/output/cache mix, the models that ran, and an hour-by-hour strip with the busiest hour.
 
