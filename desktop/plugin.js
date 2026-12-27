@@ -1,15 +1,16 @@
 /**
  * AI Subscriptions: plans, live quota and token usage across this PC.
  *
- * Page (/ai-subscriptions) with three tabs (Overview, Usage, Plans) plus a
- * status-bar chip whose popover shows the tightest quota and today's tokens.
+ * Page (/ai-subscriptions) with Overview and Usage tabs, plus a status-bar chip
+ * whose popover shows the tightest quota and today's tokens. Page and chip read
+ * one view model (buildView), so they cannot disagree about what is current.
  *
  * Backend (plugins/ai-subscriptions/dashboard): GET /subscriptions, GET
  * /usage?days=N, POST /refresh. Token usage covers Hermes, Claude Code and the
  * Grok CLI. Everything is read-only and theme-variable styled.
  */
 import * as sdk from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'ai-subscriptions'
@@ -17,11 +18,22 @@ const ROUTE = '/ai-subscriptions'
 const REFRESH_MS = 5 * 60 * 1000
 const LIVE_MS = 45 * 1000
 const USAGE_MS = 2 * 60 * 1000
+const HIDDEN_KEY = 'hidden_subs'
+const NARROW_PX = 560
+const RANGES = [7, 30, 90]
+const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'usage', label: 'Usage' }]
+const MODEL_PREVIEW = 25
+const DAY_MODEL_PREVIEW = 12
+const PINNED_IN_TEXT = 2
+const SORT_KEYS = ['model', 'requests', 'tokens', 'tps', 'cost']
+const DEFAULT_SORT = { key: 'tokens', dir: 'desc' }
 
 const host = sdk.host
-const { useQuery, queryClient, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS, Popover, PopoverContent, PopoverTrigger } = sdk
+const { useQuery, queryClient, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA, STATUSBAR_AREAS, Button, SegmentedControl, Skeleton, Codicon, Tip, Popover, PopoverContent, PopoverTrigger, atom, useValue } = sdk
 
 let apiCtx = null
+// Hidden provider keys. One atom so the page and the mounted chip update together.
+const $hidden = atom(new Set())
 
 const SOURCES = [
   { id: 'hermes', label: 'Hermes', color: 'var(--ui-blue)' },
@@ -29,6 +41,7 @@ const SOURCES = [
   { id: 'grok', label: 'Grok CLI', color: 'var(--ui-purple)' }
 ]
 const SRC = Object.fromEntries(SOURCES.map(s => [s.id, s]))
+const srcOf = id => SRC[id] || { id: String(id), label: String(id), color: 'var(--ui-text-quaternary)' }
 const ORDER = ['anthropic', 'xai-oauth', 'nous', 'copilot']
 const NAMES = {
   nous: 'Nous Portal',
@@ -37,12 +50,17 @@ const NAMES = {
   copilot: 'GitHub Copilot',
   'openai-codex': 'OpenAI Codex'
 }
+const SHORT = { anthropic: 'Claude', 'xai-oauth': 'Grok', nous: 'Nous', copilot: 'Copilot', 'openai-codex': 'Codex' }
 
 // h(type, props, ...children): tiny wrapper so the file reads like markup.
+// The key goes to jsx() as its own argument; inside props it warns when spread.
 function h(type, props, ...kids) {
-  if (kids.length === 0) return jsx(type, props || {})
-  if (kids.length === 1) return jsx(type, { ...(props || {}), children: kids[0] })
-  return jsxs(type, { ...(props || {}), children: kids })
+  const { key, ...rest } = props || {}
+  let make = jsx
+  let p = rest
+  if (kids.length === 1) p = { ...rest, children: kids[0] }
+  else if (kids.length > 1) { make = jsxs; p = { ...rest, children: kids } }
+  return key === undefined ? make(type, p) : make(type, p, key)
 }
 
 // ── Formatters ──────────────────────────────────────────────────────────────
@@ -66,11 +84,19 @@ function fmtMoney(n) {
   return '$' + (n >= 100 ? n.toFixed(0) : n.toFixed(2))
 }
 
-function fmtReset(iso) {
+const parseTime = iso => {
   const t = Date.parse(iso || '')
-  if (Number.isNaN(t)) return null
-  const m = Math.round((t - Date.now()) / 60000)
-  if (m < 0) return 'reset ' + new Date(t).toLocaleDateString()
+  return Number.isNaN(t) ? null : t
+}
+
+// "1 Dec": the en-GB order is fixed so copy does not depend on the reader's locale.
+const fmtDay = t => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+
+function fmtReset(iso, now = Date.now()) {
+  const t = parseTime(iso)
+  if (t == null) return null
+  const m = Math.round((t - now) / 60000)
+  if (m < 0) return 'reset ' + fmtDay(t)
   if (m < 1) return 'resets now'
   if (m < 60) return 'resets in ' + m + 'm'
   const hrs = Math.round(m / 60)
@@ -78,32 +104,53 @@ function fmtReset(iso) {
   return 'resets in ' + Math.round(hrs / 24) + 'd'
 }
 
-function fmtClock(value) {
-  const t = value instanceof Date ? value.getTime() : Date.parse(value || '')
-  return Number.isNaN(t) ? null : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+function fmtClock(value, seconds = true) {
+  const t = value instanceof Date ? value.getTime() : parseTime(value)
+  if (t == null) return null
+  return new Date(t).toLocaleTimeString([], seconds
+    ? { hour: '2-digit', minute: '2-digit', second: '2-digit' }
+    : { hour: '2-digit', minute: '2-digit' })
 }
 
-function age(stamp, stale) {
-  const t = Date.parse(stamp || '')
-  if (Number.isNaN(t)) return { text: 'age unknown', live: false }
+function staleAge(stamp) {
+  const t = parseTime(stamp)
+  if (t == null) return 'last good reading, age unknown'
   const mins = Math.max(0, Math.round((Date.now() - t) / 60000))
-  if (stale) return { text: 'last good reading, ' + (mins < 90 ? mins + 'm' : mins < 2160 ? Math.round(mins / 60) + 'h' : Math.round(mins / 1440) + 'd') + ' ago', live: false }
-  if (mins < 2) return { text: 'live, just now', live: true }
-  if (mins < 90) return { text: 'live, ' + mins + 'm ago', live: true }
-  if (mins < 2160) return { text: 'cached, ' + Math.round(mins / 60) + 'h old', live: false }
-  return { text: 'cached, ' + Math.round(mins / 1440) + 'd old', live: false }
+  const span = mins < 90 ? mins + 'm' : mins < 2160 ? Math.round(mins / 60) + 'h' : Math.round(mins / 1440) + 'd'
+  return 'last good reading, ' + span + ' ago'
 }
 
 const fmtTps = v => (v == null || !isFinite(v) ? null : (v >= 100 ? Math.round(v) : Math.round(v * 10) / 10) + ' t/s')
 const tone = used => (used == null ? 'var(--ui-stroke-secondary)' : used >= 85 ? 'var(--ui-red)' : used >= 60 ? 'var(--ui-yellow)' : 'var(--ui-green)')
+const clamp01 = x => Math.min(1, Math.max(0, x))
+const txt = x => (x == null || x === '' ? 'unknown error' : String(x))
+
+// Share of tokens that were cache reads, or null when it cannot be stated honestly.
+function cacheShare(period) {
+  if (!period || !(Number(period.tokens) > 0)) return null
+  const read = Number(period.cache_read)
+  if (period.cache_read == null || !Number.isFinite(read)) return null
+  return Math.round(clamp01(read / Number(period.tokens)) * 100)
+}
+
+// Cost cell: '-' when no request in the row has a price, '$1.20+' when some do not.
+function costCell(row) {
+  const req = Number(row.requests) || 0
+  const unpriced = Number(row.unpriced_requests) || 0
+  if (unpriced > 0 && unpriced >= req) return { text: '-', note: 'no price recorded' }
+  if (unpriced > 0) return { text: fmtMoney(row.cost) + '+', note: 'some calls have no price, so this total is partial' }
+  return { text: fmtMoney(row.cost), note: null }
+}
 
 // ── Data merge ──────────────────────────────────────────────────────────────
+
+const isFailNote = d => String(d).startsWith('last check failed')
 
 function mergePlans(subs, live) {
   const map = new Map()
   const slot = key => {
     if (!map.has(key)) {
-      map.set(key, { key, name: NAMES[key] || key, account: null, plan: null, windows: [], details: [], sources: [], pool: [], live: false, stamp: null })
+      map.set(key, { key, name: NAMES[key] || key, account: null, plan: null, windows: [], details: [], sources: [], pool: [], live: false, stale: false, stamp: null, error: null })
     }
     return map.get(key)
   }
@@ -129,7 +176,7 @@ function mergePlans(subs, live) {
     e.stamp = snap.fetched_at
     e.stale = true
   }
-  const failed = new Set(((live && live.errors) || []).map(x => x.provider))
+  const errors = new Map(((live && live.errors) || []).map(x => [x.provider, txt(x.error)]))
   for (const snap of (live && live.snapshots) || []) {
     const e = slot(snap.provider)
     e.live = true
@@ -140,7 +187,7 @@ function mergePlans(subs, live) {
     e.stale = !!snap.stale
   }
   const list = [...map.values()]
-  for (const e of list) e.failed = failed.has(e.key) && !e.live
+  for (const e of list) e.error = !e.live && errors.has(e.key) ? errors.get(e.key) : null
   list.sort((a, b) => {
     const ia = ORDER.indexOf(a.key)
     const ib = ORDER.indexOf(b.key)
@@ -149,143 +196,442 @@ function mergePlans(subs, live) {
   return list
 }
 
-function tightest(plans) {
-  let best = null
+// ── View model (pure: used by the page, the chip and the tests) ─────────────
+
+const hasPercent = w => !!w && typeof w.used_percent === 'number' && Number.isFinite(w.used_percent)
+
+// A window is current until its reset passes. An unparseable reset is treated as
+// missing, so a bad timestamp never hides a reading.
+function currentWindows(p, now = Date.now()) {
+  return (p.windows || []).filter(w => {
+    if (!hasPercent(w)) return false
+    const reset = parseTime(w.reset_at)
+    return reset == null || reset > now
+  })
+}
+
+function providerState(p, now = Date.now()) {
+  if (!(p.windows || []).some(hasPercent)) return 'no_quota'
+  if (!currentWindows(p, now).length) return 'expired'
+  return p.stale || !p.live ? 'stale' : 'live'
+}
+
+// How much of the window has passed, 0..1. Null when the window length or the reset is unknown
+// (snapshots saved before length_s existed have no length).
+function elapsedShare(w, now = Date.now()) {
+  const len = Number(w.length_s)
+  const reset = parseTime(w.reset_at)
+  if (!Number.isFinite(len) || len <= 0 || reset == null) return null
+  return clamp01(1 - (reset - now) / (len * 1000))
+}
+
+function lastResetOf(p) {
+  const times = (p.windows || []).filter(hasPercent).map(w => parseTime(w.reset_at)).filter(t => t != null)
+  return times.length ? Math.max(...times) : null
+}
+
+function expiredText(p) {
+  const t = lastResetOf(p)
+  return 'window reset ' + (t == null ? 'time unknown' : fmtDay(t)) + ', no reading since'
+}
+
+const worstWindow = e => e.current.reduce((a, w) => (a == null || w.used_percent > a.used_percent ? w : a), null)
+
+function buildView(plans, hidden = new Set(), now = Date.now()) {
+  const view = { quota: [], expired: [], noQuota: [], hidden: [], tightest: null }
   for (const p of plans) {
-    for (const w of p.windows) {
-      if (w.used_percent == null) continue
-      if (!best || w.used_percent > best.used) best = { used: w.used_percent, provider: p.name, label: w.label, reset: w.reset_at, live: p.live }
+    const state = providerState(p, now)
+    const entry = { ...p, state, current: currentWindows(p, now) }
+    if (hidden.has(p.key)) view.hidden.push(entry)
+    else if (state === 'no_quota') view.noQuota.push(entry)
+    else if (state === 'expired') view.expired.push(entry)
+    else view.quota.push(entry)
+  }
+  const top = e => Math.max(...e.current.map(w => w.used_percent))
+  view.quota.sort((a, b) => top(b) - top(a) || a.name.localeCompare(b.name))
+  for (const e of view.quota) {
+    for (const w of e.current) {
+      if (!view.tightest || w.used_percent > view.tightest.used) {
+        view.tightest = { key: e.key, name: e.name, short: SHORT[e.key] || e.name, label: w.label || 'Window', used: w.used_percent, reset_at: w.reset_at, state: e.state }
+      }
     }
   }
-  return best
+  return view
+}
+
+// Why a provider has no current reading, as the chip and popover say it.
+function unreadableReason(e) {
+  if (e.state === 'expired') return expiredText(e)
+  if (e.error) return 'live check failed: ' + e.error
+  return 'no quota figure'
+}
+
+// The chip's text and colour, from the view model and the pinned keys (from storage).
+function chipModel(view, pinKeys) {
+  const visible = [...view.quota, ...view.expired, ...view.noQuota]
+  const byKey = new Map(visible.map(e => [e.key, e]))
+  const pinned = [...new Set(pinKeys)].filter(k => byKey.has(k)).map(k => byKey.get(k))
+  if (!pinned.length) {
+    const t = view.tightest
+    return {
+      pinnedKeys: [],
+      parts: t ? [Math.round(t.used) + '%'] : [],
+      more: 0,
+      topUsed: t ? t.used : null,
+      title: t ? t.short + ' ' + t.label + ' ' + Math.round(t.used) + '% used (tightest)' : 'AI subscription usage'
+    }
+  }
+  const items = pinned.map(e => {
+    const name = SHORT[e.key] || e.name
+    const reading = e.state === 'live' || e.state === 'stale'
+    if (!reading) return { text: name + ' -', used: null, tip: name + ': ' + unreadableReason(e) }
+    const w = worstWindow(e)
+    return { text: name + ' ' + Math.round(w.used_percent) + '%', used: w.used_percent, tip: name + ' ' + Math.round(w.used_percent) + '% (' + w.label + ')' }
+  })
+  const shown = items.slice(0, PINNED_IN_TEXT)
+  const used = shown.map(x => x.used).filter(x => x != null)
+  return {
+    pinnedKeys: pinned.map(e => e.key),
+    parts: shown.map(x => x.text),
+    more: items.length - shown.length,
+    topUsed: used.length ? Math.max(...used) : null,
+    title: items.map(x => x.tip).join('; ')
+  }
+}
+
+// The one sentence the Overview leads with.
+function headlineOf(view, loading) {
+  const t = view.tightest
+  if (!t) {
+    if (loading) return 'Checking subscriptions...'
+    return view.expired.length ? 'No current quota reading.' : 'No quota data yet.'
+  }
+  const pct = Math.round(t.used)
+  const label = String(t.label).toLowerCase()
+  const reset = fmtReset(t.reset_at)
+  const tail = reset ? ', ' + reset : ''
+  if (pct >= 100) return t.short + ' ' + label + ' is used up' + tail
+  return t.short + ' ' + label + ' is the tightest: ' + pct + '% used' + tail
+}
+
+function activeSourcesOf(data) {
+  if (!data) return []
+  if (Array.isArray(data.active_sources)) return data.active_sources.filter(id => SRC[id])
+  const cov = data.coverage || {}
+  return SOURCES.map(s => s.id).filter(id => cov[id] && (cov[id].records > 0 || cov[id].first))
+}
+
+// Everything the page shows as a problem, in the order it is read.
+function buildProblems({ subsQ, liveQ, usageQ, usage, staleBackend, view, plans, hidden }) {
+  const out = []
+  if (staleBackend) {
+    out.push({
+      key: 'backend',
+      text: 'The Hermes backend is still running the previous plugin code, so usage across Claude Code and Grok is not available yet.',
+      hint: 'Quit and reopen Hermes once. After that, backend changes load without a restart.'
+    })
+  }
+  if (subsQ.isError) out.push({ key: 'subs', text: 'Subscription list failed: ' + txt(subsQ.error && subsQ.error.message), hint: 'Press Refresh to try again.' })
+  if (liveQ.isError) out.push({ key: 'live', text: 'Live poll failed: ' + txt(liveQ.error && liveQ.error.message) + '.', hint: 'Showing cached values. Press Refresh to try again.' })
+  const shownErrors = ((liveQ.data && liveQ.data.errors) || []).filter(e => !hidden.has(e.provider))
+  for (const e of shownErrors) {
+    const p = plans.find(x => x.key === e.provider)
+    out.push({
+      key: 'provider:' + e.provider,
+      text: (NAMES[e.provider] || e.provider) + ': live check failed, ' + txt(e.error) + '.',
+      hint: p && p.windows.length ? 'Showing the last good reading.' : 'No reading yet.'
+    })
+  }
+  if (usageQ.isError && !staleBackend) {
+    out.push({ key: 'usage', text: 'Usage read failed: ' + txt(usageQ.error && usageQ.error.message) + '.', hint: usage ? 'Showing the last good reading.' : 'No usage numbers yet.' })
+  }
+  for (const s of (usage && usage.scan_errors) || []) {
+    out.push({
+      key: 'scan:' + s.source + ':' + s.kind,
+      text: 'Could not read ' + srcOf(s.source).label + ' ' + (s.kind === 'speed' ? 'speed timings' : 'usage logs') + ': ' + txt(s.error) + '.',
+      hint: 'Totals for that source may be low.'
+    })
+  }
+  for (const e of view.expired) out.push({ key: 'expired:' + e.key, text: e.name + ': ' + expiredText(e) })
+  return out
+}
+
+function buildPageModel({ subsQ, liveQ, usageQ, usage, staleBackend, hidden }) {
+  const plans = mergePlans(subsQ.data, liveQ.data)
+  const view = buildView(plans, hidden)
+  const problems = buildProblems({ subsQ, liveQ, usageQ, usage, staleBackend, view, plans, hidden })
+  return { plans, view, problems }
+}
+
+// Usage: the selected range, filtered to the enabled sources.
+function sortModels(models, sort) {
+  const dir = sort.dir === 'asc' ? 1 : -1
+  models.sort((a, b) => {
+    const av = a[sort.key], bv = b[sort.key]
+    if (typeof av === 'string' || typeof bv === 'string') return String(av).localeCompare(String(bv)) * dir
+    // untimed rows sort last in both directions
+    if (av == null && bv == null) return 0
+    if (av == null) return 1
+    if (bv == null) return -1
+    return (av - bv) * dir
+  })
+}
+
+function buildUsageView(data, enabled, sort) {
+  const on = id => enabled.has(id)
+  const days = (data.by_day || []).map(d => {
+    let tokens = 0, cost = 0, requests = 0
+    const parts = []
+    for (const s of SOURCES) {
+      const v = d.s && d.s[s.id]
+      if (!v || !on(s.id)) continue
+      tokens += v.tokens; cost += v.cost; requests += v.requests
+      parts.push({ id: s.id, tokens: v.tokens })
+    }
+    return { date: d.date, tokens, cost, requests, parts }
+  })
+  const total = days.reduce((a, d) => ({ tokens: a.tokens + d.tokens, cost: a.cost + d.cost, requests: a.requests + d.requests }), { tokens: 0, cost: 0, requests: 0 })
+  const models = (data.by_model || []).filter(m => on(m.src)).map(m => ({ ...m, tps: m.speed && m.speed.tps != null ? m.speed.tps : null }))
+  sortModels(models, sort)
+  const sources = (data.by_source || []).filter(s => on(s.id))
+  const sum = (xs, f) => xs.reduce((a, x) => a + (Number(f(x)) || 0), 0)
+  return {
+    days,
+    total,
+    models,
+    sources,
+    fresh: sum(sources, s => s.input + s.output + s.cache_write),
+    cacheRead: sum(sources, s => s.cache_read),
+    calls: sum(sources, s => s.requests),
+    cost: sum(sources, s => s.cost),
+    unpriced: sum(models, m => m.unpriced_requests),
+    speed: data.speed || null
+  }
 }
 
 // ── Styles ──────────────────────────────────────────────────────────────────
 
 const line = '1px solid var(--ui-stroke-secondary)'
+const TEXT = 'var(--ui-text-primary)'
+const SECONDARY = 'var(--ui-text-secondary)'
+const TERTIARY = 'var(--ui-text-tertiary)'
+const QUATERNARY = 'var(--ui-text-quaternary)'
+
 const S = {
-  page: { padding: 20, display: 'flex', flexDirection: 'column', gap: 14, height: '100%', overflowY: 'auto', color: 'var(--ui-text-primary)' },
-  muted: { fontSize: 12, color: 'var(--ui-text-secondary)' },
-  faint: { fontSize: 11, color: 'var(--ui-text-quaternary)' },
-  card: { border: line, borderRadius: 8, padding: 12, display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 },
-  grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12 },
-  tiles: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: 10 },
-  title: { fontSize: 12, fontWeight: 600, letterSpacing: 0.5, textTransform: 'uppercase', color: 'var(--ui-text-secondary)' }
+  page: { height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 20, color: TEXT },
+  column: { display: 'flex', flexDirection: 'column', gap: 18, maxWidth: 1040, minWidth: 0 },
+  header: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+  h1: { fontSize: 18, fontWeight: 600, margin: 0 },
+  headline: { fontSize: 18, fontWeight: 600, margin: 0, lineHeight: 1.35 },
+  section: { display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 },
+  sectionTitle: { fontSize: 12, fontWeight: 600, color: SECONDARY },
+  muted: { fontSize: 12, color: SECONDARY, lineHeight: 1.45 },
+  faint: { fontSize: 11, color: TERTIARY },
+  quiet: { fontSize: 11, color: QUATERNARY, lineHeight: 1.45 },
+  problem: { display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 12, lineHeight: 1.45, paddingTop: 8, borderTop: line },
+  block: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 },
+  blockHead: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 },
+  blockName: { fontSize: 13, fontWeight: 600, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  rows: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 },
+  qrow: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
+  qlabel: { width: 104, flexShrink: 1, minWidth: 0, fontSize: 12, color: SECONDARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  qpct: { width: 40, flexShrink: 0, textAlign: 'right', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
+  qreset: { width: 92, flexShrink: 0, textAlign: 'right', fontSize: 11, color: TERTIARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  figures: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 12 },
+  figure: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 },
+  figureValue: { fontSize: 18, fontWeight: 600, fontVariantNumeric: 'tabular-nums' },
+  disclosure: { display: 'flex', alignItems: 'center', gap: 6, padding: 0, background: 'transparent', border: 'none', cursor: 'pointer', fontFamily: 'inherit', fontSize: 12, fontWeight: 600, color: SECONDARY, textAlign: 'left' },
+  caret: { width: 10, display: 'inline-block' },
+  wrapLine: { display: 'flex', flexWrap: 'wrap', gap: '6px 16px', alignItems: 'center', fontSize: 12 },
+  tableRow: { display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', fontSize: 12, minWidth: 0 },
+  sortBtn: { width: '100%', padding: 0, margin: 0, border: 'none', borderRadius: 4, background: 'transparent', fontFamily: 'inherit', fontSize: 11, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: 'pointer', userSelect: 'none' },
+  popHead: { display: 'flex', alignItems: 'center', gap: 8, flex: 'none' },
+  popData: { display: 'flex', flexDirection: 'column', gap: 10, flex: '1 1 auto', minHeight: 0, overflowY: 'auto' },
+  popFooter: { display: 'flex', flexDirection: 'column', gap: 8, flex: 'none', borderTop: line, paddingTop: 8 },
+  settings: { display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 'min(240px, 40vh)', overflowY: 'auto' }
 }
 
-function Btn({ children, onClick, active, disabled, title, style }) {
-  return h('button', {
-    type: 'button', onClick, disabled, title,
-    style: {
-      fontSize: 12, padding: '4px 11px', borderRadius: 6, cursor: disabled ? 'default' : 'pointer',
-      border: line, color: active ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
-      background: active ? 'var(--ui-stroke-secondary)' : 'transparent', opacity: disabled ? 0.6 : 1, ...(style || {})
-    }
-  }, children)
+// ── Small components ────────────────────────────────────────────────────────
+
+function Section({ title, children }) {
+  return h('section', { style: S.section }, h('div', { style: S.sectionTitle }, title), children)
 }
 
-function Bar({ used }) {
-  const p = used == null ? 0 : Math.max(0, Math.min(100, used))
-  return h('div', { style: { flex: 1, height: 6, borderRadius: 3, background: 'var(--ui-stroke-secondary)', overflow: 'hidden', minWidth: 40 } },
-    h('div', { style: { width: p + '%', height: '100%', background: tone(used), borderRadius: 3, transition: 'width .3s' } }))
+function Disclosure({ label, open, onToggle, controls, children }) {
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
+    h('button', { type: 'button', 'aria-expanded': open, 'aria-controls': open ? controls : undefined, onClick: onToggle, style: S.disclosure },
+      h('span', { 'aria-hidden': 'true', style: S.caret }, open ? '▾' : '▸'),
+      label),
+    open ? children : null)
 }
 
-function Tile({ label, value, sub }) {
-  return h('div', { style: { ...S.card, padding: '10px 12px', gap: 2 } },
-    h('div', { style: S.faint }, label),
-    h('div', { style: { fontSize: 18, fontWeight: 600 } }, value),
-    sub ? h('div', { style: { fontSize: 11, color: 'var(--ui-text-secondary)' } }, sub) : null)
+function Problem({ text, hint }) {
+  return h('div', { style: S.problem },
+    h(Codicon, { name: 'warning', size: 13, style: { color: SECONDARY, flexShrink: 0, marginTop: 1 } }),
+    h('div', { style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 } },
+      h('span', null, text),
+      hint ? h('span', { style: S.faint }, hint) : null))
 }
 
-function WindowRow({ w }) {
-  return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-    h('span', { style: { width: 112, fontSize: 12, color: 'var(--ui-text-secondary)', flexShrink: 0 } }, w.label || 'Window'),
-    h(Bar, { used: w.used_percent }),
-    h('span', { style: { width: 40, textAlign: 'right', fontSize: 12, flexShrink: 0 } }, w.used_percent == null ? '-' : Math.round(w.used_percent) + '%'),
-    h('span', { style: { width: 92, textAlign: 'right', fontSize: 11, color: 'var(--ui-text-quaternary)', flexShrink: 0 } }, fmtReset(w.reset_at) || (w.detail || '')))
+function Figure({ label, value, sub }) {
+  return h('div', { style: S.figure },
+    h('span', { style: S.faint }, label),
+    h('span', { style: S.figureValue }, value),
+    sub ? h('span', { style: S.faint }, sub) : null)
 }
 
-// ── Plans ───────────────────────────────────────────────────────────────────
+function Skeletons({ text }) {
+  return h('div', { style: S.column },
+    h(Skeleton, { style: { height: 14, width: 180 } }),
+    h(Skeleton, { style: { height: 56 } }),
+    h(Skeleton, { style: { height: 56 } }),
+    text ? h('div', { style: S.muted }, text) : null)
+}
 
-function PlanCard({ plan, compact }) {
-  const a = age(plan.stamp, plan.stale)
-  const hasNumbers = plan.windows.length > 0
-  return h('div', { style: S.card },
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-      h('span', { style: { width: 8, height: 8, borderRadius: '50%', background: plan.live && !plan.stale ? 'var(--ui-green)' : 'var(--ui-stroke-secondary)', flexShrink: 0 } }),
-      h('span', { style: { fontWeight: 600, fontSize: 13, flex: 1 } }, plan.name),
-      plan.plan ? h('span', { style: { ...S.faint, border: line, borderRadius: 4, padding: '1px 6px' } }, plan.plan) : null),
-    plan.account && !compact ? h('div', { style: S.faint }, plan.account) : null,
-    hasNumbers ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } }, plan.windows.map((w, i) => h(WindowRow, { key: i, w }))) : null,
-    plan.windows.filter(w => w.detail).length && !compact
-      ? h('div', { style: S.faint }, plan.windows.filter(w => w.detail).map(w => w.label + ': ' + w.detail).join('  ·  '))
-      : null,
-    plan.details.length ? h('div', { style: { ...S.muted, display: 'flex', flexDirection: 'column', gap: 2 } }, plan.details.slice(0, compact ? 2 : 6).map((d, i) => h('div', { key: i }, d))) : null,
-    !hasNumbers && !plan.details.length ? h('div', { style: S.faint }, plan.failed ? 'live check failed, no earlier reading' : 'waiting for the first live reading') : null,
-    h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 6 } },
-      h('span', { style: { ...S.faint, color: a.live ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)' } }, hasNumbers || plan.live ? a.text : ''),
-      !compact && plan.sources.length ? h('span', { style: S.faint }, plan.sources.join(' · ')) : null))
+const READING_LOGS = 'Reading Claude Code logs. The first read can take about 20 seconds.'
+
+function QuotaRow({ w, now = Date.now() }) {
+  const used = Math.round(w.used_percent)
+  const share = elapsedShare(w, now)
+  const reset = fmtReset(w.reset_at, now)
+  const label = w.label || 'Window'
+  const summary = label + ': ' + used + '% used' +
+    (share != null ? ', ' + Math.round(share * 100) + '% of the window gone' : '') +
+    (reset ? ', ' + reset : '')
+  return h(Tip, { label: summary },
+    h('div', { role: 'group', 'aria-label': summary, style: S.qrow },
+      h('span', { style: S.qlabel }, label),
+      h('div', { style: { position: 'relative', flex: 1, minWidth: 40, height: 6 } },
+        h('div', { style: { position: 'absolute', inset: 0, borderRadius: 3, background: 'var(--ui-stroke-secondary)', overflow: 'hidden' } },
+          h('div', { style: { width: clamp01(used / 100) * 100 + '%', height: '100%', borderRadius: 3, background: tone(w.used_percent) } })),
+        share != null
+          ? h('div', { 'aria-hidden': 'true', style: { position: 'absolute', left: (share * 100).toFixed(2) + '%', top: -3, height: 12, width: 2, marginLeft: -1, borderRadius: 1, background: TEXT } })
+          : null),
+      h('span', { style: S.qpct }, used + '%'),
+      h('span', { style: S.qreset }, reset || '')))
+}
+
+function staleLine(p) {
+  const note = (p.details || []).map(String).find(isFailNote)
+  const reason = note ? 'Last check failed: ' + note.slice('last check failed'.length).replace(/^:\s*/, '') : null
+  return reason ? staleAge(p.stamp) + '. ' + reason : staleAge(p.stamp)
+}
+
+// Dollar amounts in plan details break the no-dollars rule on the Overview and the popover.
+const hasDollar = d => String(d).includes('$')
+
+function ProviderBlock({ entry, compact, onHide }) {
+  const details = compact ? [] : (entry.details || []).filter(d => !isFailNote(d) && !hasDollar(d)).slice(0, 6)
+  return h('div', { style: S.block },
+    h('div', { style: S.blockHead },
+      h('span', { style: S.blockName }, entry.name),
+      entry.plan ? h('span', { style: S.faint }, String(entry.plan)) : null,
+      h('span', { style: { flex: 1 } }),
+      onHide ? h(Button, { variant: 'ghost', size: 'xs', 'aria-label': 'Hide ' + entry.name, onClick: onHide }, 'Hide') : null),
+    !compact && entry.account ? h('div', { style: S.faint }, String(entry.account)) : null,
+    h('div', { style: S.rows }, entry.current.map((w, i) => h(QuotaRow, { key: i, w }))),
+    entry.state === 'stale' ? h('div', { style: S.faint }, staleLine(entry)) : null,
+    details.length ? h('div', { style: S.muted }, ...details.map((d, i) => h('div', { key: i }, String(d)))) : null)
 }
 
 // ── Usage ───────────────────────────────────────────────────────────────────
 
-function useUsageView(data, enabled, sort) {
-  return useMemo(() => {
-    if (!data) return null
-    const on = id => enabled.has(id)
-    const days = (data.by_day || []).map(d => {
-      let tokens = 0, cost = 0, requests = 0
-      const parts = []
-      for (const s of SOURCES) {
-        const v = d.s[s.id]
-        if (!v || !on(s.id)) continue
-        tokens += v.tokens; cost += v.cost; requests += v.requests
-        parts.push({ id: s.id, tokens: v.tokens })
-      }
-      return { date: d.date, tokens, cost, requests, parts }
-    })
-    const total = days.reduce((a, d) => ({ tokens: a.tokens + d.tokens, cost: a.cost + d.cost, requests: a.requests + d.requests }), { tokens: 0, cost: 0, requests: 0 })
-    const models = (data.by_model || []).filter(m => on(m.src))
-      .map(m => ({ ...m, tps: m.speed && m.speed.tps != null ? m.speed.tps : null }))
-    const dir = sort.dir === 'asc' ? 1 : -1
-    models.sort((a, b) => {
-      const av = a[sort.key], bv = b[sort.key]
-      if (typeof av === 'string' || typeof bv === 'string') return String(av).localeCompare(String(bv)) * dir
-      // untimed rows sort last in both directions
-      if (av == null && bv == null) return 0
-      if (av == null) return 1
-      if (bv == null) return -1
-      return (av - bv) * dir
-    })
-    return { days, total, models, speed: data.speed || null }
-  }, [data, enabled, sort])
+// Fragment 06: a real button per day in a roving-tabindex row. Arrow keys move the
+// selection by one day; the selected day gets an accent ring, and every bar keeps full colour.
+function localDateStr(d = new Date()) {
+  const p = n => String(n).padStart(2, '0')
+  return String(d.getFullYear()).padStart(4, '0') + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate())
 }
 
 function StackChart({ days, selected, onPick }) {
   const max = Math.max(1, ...days.map(d => d.tokens))
-  return h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 2, height: 110 } }, days.map(d => {
+  const today = localDateStr(new Date())
+  const selectedIdx = days.findIndex(d => d.date === selected)
+  const tabStop = selectedIdx >= 0 ? selectedIdx : days.length - 1
+
+  const ids = []
+  days.forEach(d => (d.parts || []).forEach(p => { if (!ids.includes(p.id)) ids.push(p.id) }))
+  const rank = id => {
+    const i = SOURCES.findIndex(s => s.id === id)
+    return i < 0 ? SOURCES.length : i
+  }
+  ids.sort((a, b) => rank(a) - rank(b))
+
+  const totalOf = id => days.reduce((sum, d) => sum + (d.parts || [])
+    .filter(p => p.id === id)
+    .reduce((x, p) => x + (Number(p.tokens) || 0), 0), 0)
+
+  const onKeyDown = (e, i) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    e.preventDefault()
+    const next = Math.min(days.length - 1, Math.max(0, i + (e.key === 'ArrowRight' ? 1 : -1)))
+    if (next === i) return
+    if (days[next].date !== selected) onPick(days[next].date)
+    const row = e.currentTarget.parentElement
+    if (row && row.children[next]) row.children[next].focus()
+  }
+
+  const bars = days.map((d, i) => {
     const on = selected === d.date
-    return h('div', {
-      key: d.date, role: 'button', onClick: () => onPick(on ? null : d.date),
-      title: d.date + ': ' + fmtNum(d.tokens) + ' tokens, ' + fmtMoney(d.cost) + ' est.',
+    const isToday = d.date === today
+    const label = d.date + ', ' + fmtNum(d.tokens) + ' tokens, ' + fmtMoney(d.cost) + ' est.'
+    return h('button', {
+      key: d.date,
+      type: 'button',
+      'aria-label': label,
+      'aria-pressed': on,
+      'aria-current': isToday ? 'date' : undefined,
+      title: label,
+      tabIndex: i === tabStop ? 0 : -1,
+      onClick: () => onPick(on ? null : d.date),
+      onKeyDown: e => onKeyDown(e, i),
       style: {
-        flex: 1, minWidth: 3, height: '100%', display: 'flex', flexDirection: 'column-reverse',
+        flex: 1, minWidth: 3, height: '100%', padding: 0, margin: 0, border: 'none',
+        font: 'inherit', color: 'inherit', display: 'flex', flexDirection: 'column',
         cursor: 'pointer', borderRadius: 4, outlineOffset: 2, transition: 'background 120ms ease',
-        // Every bar keeps full colour; the picked one gets an accent ring instead of dimming the rest.
-        outline: on ? '1.5px solid var(--ui-accent)' : 'none',
+        outline: on ? '1.5px solid var(--ui-accent)' : undefined,
         background: on ? 'color-mix(in oklab, var(--ui-accent) 14%, transparent)' : 'transparent'
       }
     },
-      d.tokens === 0
-        ? h('div', { style: { height: 3, background: 'var(--ui-stroke-secondary)', borderRadius: 2, opacity: 0.6 } })
-        : d.parts.filter(p => p.tokens > 0).map(p => h('div', { key: p.id, style: { height: (p.tokens / max * 100).toFixed(2) + '%', minHeight: 2, background: SRC[p.id].color } })))
-  }))
+      h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column-reverse' } },
+        d.tokens === 0
+          ? h('div', { style: { height: 3, background: 'var(--ui-stroke-secondary)', borderRadius: 2, opacity: 0.6 } })
+          : (d.parts || []).filter(p => p.tokens > 0).map(p => h('div', {
+            key: p.id,
+            style: { height: (p.tokens / max * 100).toFixed(2) + '%', minHeight: 2, background: srcOf(p.id).color }
+          }))),
+      h('div', {
+        'aria-hidden': true,
+        style: { flex: 'none', height: 2, marginTop: 3, borderRadius: 1, background: isToday ? 'var(--ui-accent)' : 'transparent' }
+      }))
+  })
+
+  const legend = ids.length ? h('div', {
+    style: { display: 'flex', flexWrap: 'wrap', gap: '4px 14px', fontSize: 11, color: SECONDARY }
+  }, ids.map(id => h('span', {
+    key: id,
+    style: { display: 'inline-flex', alignItems: 'center', gap: 6 }
+  },
+    h('span', { 'aria-hidden': true, style: { width: 8, height: 8, borderRadius: 2, flex: 'none', background: srcOf(id).color } }),
+    h('span', null, srcOf(id).label),
+    h('span', {
+      title: 'Total across ' + days.length + ' day' + (days.length === 1 ? '' : 's'),
+      style: { fontVariantNumeric: 'tabular-nums', fontWeight: 600, color: TEXT }
+    }, fmtNum(totalOf(id)))))) : null
+
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
+    h('div', {
+      role: 'group',
+      'aria-label': 'Tokens per day',
+      style: { display: 'flex', alignItems: 'flex-end', gap: 2, height: 110 }
+    }, bars),
+    legend)
 }
 
 function MiniStat({ label, value, sub }) {
   return h('div', { style: { minWidth: 92 } },
-    h('div', { style: { fontSize: 10, textTransform: 'uppercase', letterSpacing: 0.4, color: 'var(--ui-text-quaternary)' } }, label),
-    h('div', { style: { fontSize: 14, fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, value),
+    h('div', { style: S.faint }, label),
+    h('div', { style: { fontSize: 13, fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, value),
     sub ? h('div', { style: S.faint }, sub) : null)
 }
 
@@ -311,302 +657,489 @@ function HourStrip({ hours, peak }) {
 }
 
 function DayDetail({ date, detail, enabled, rangeTokens, onClear }) {
+  const [showAllModels, setShowAllModels] = useState(false)
   const weekday = new Date(date + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long' })
   const sources = ((detail && detail.sources) || []).filter(x => enabled.has(x.id))
   const models = ((detail && detail.models) || []).filter(m => enabled.has(m.src))
-  const total = sources.reduce((a, x) => a + x.tokens, 0)
-  const calls = sources.reduce((a, x) => a + x.requests, 0)
-  const cost = sources.reduce((a, x) => a + x.cost, 0)
+  const visibleModels = showAllModels ? models : models.slice(0, DAY_MODEL_PREVIEW)
+  const total = sources.reduce((a, x) => a + (Number(x.tokens) || 0), 0)
+  const calls = sources.reduce((a, x) => a + (Number(x.requests) || 0), 0)
+  const money = costCell({
+    cost: sources.reduce((a, x) => a + (Number(x.cost) || 0), 0),
+    requests: calls,
+    unpriced_requests: models.reduce((a, m) => a + (Number(m.unpriced_requests) || 0), 0)
+  })
   const maxSrc = Math.max(1, ...sources.map(x => x.tokens))
-  const maxModel = Math.max(1, ...models.slice(0, 12).map(m => m.tokens))
+  const maxModel = Math.max(1, ...visibleModels.map(m => m.tokens))
   const peak = detail && detail.peak_hour != null ? detail.peak_hour : null
-  return h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: line, display: 'flex', flexDirection: 'column', gap: 12 } },
+  return h('div', { style: { marginTop: 4, paddingTop: 12, borderTop: line, display: 'flex', flexDirection: 'column', gap: 12 } },
     h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } },
       h('strong', { style: { fontSize: 13 } }, weekday + ', ' + date),
       total ? null : h('span', { style: S.faint }, 'nothing logged'),
       h('span', { style: { flex: 1 } }),
       onClear ? h('button', { type: 'button', onClick: onClear, title: 'Back to the latest day',
-        style: { background: 'transparent', border: 'none', color: 'var(--ui-text-quaternary)', cursor: 'pointer', fontSize: 11 } }, 'close') : null),
+        style: { background: 'transparent', border: 'none', color: TERTIARY, cursor: 'pointer', fontSize: 11, fontFamily: 'inherit' } }, 'close') : null),
     h('div', { style: { display: 'flex', gap: 18, flexWrap: 'wrap' } },
       h(MiniStat, { label: 'Tokens', value: fmtNum(total), sub: rangeTokens ? Math.round(total / rangeTokens * 100) + '% of range' : null }),
       h(MiniStat, { label: 'Calls', value: fmtNum(calls) }),
-      h(MiniStat, { label: 'Est. value', value: fmtMoney(cost), sub: 'list prices' }),
+      h(MiniStat, { label: 'Est. value', value: money.text, sub: money.note || 'list prices' }),
       h(MiniStat, { label: 'Avg speed', value: fmtTps(detail && detail.speed && detail.speed.tps) || 'n/a',
         sub: detail && detail.speed && detail.speed.calls ? fmtNum(detail.speed.calls) + ' timed calls' : 'untimed' }),
       h(MiniStat, { label: 'Busiest hour', value: peak != null ? String(peak).padStart(2, '0') + ':00' : 'none',
         sub: peak != null ? fmtNum((detail.hours || [])[peak]) + ' tokens' : null })),
     h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 } },
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7 } },
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7, minWidth: 0 } },
         h('div', { style: S.faint }, 'By source'),
         ...sources.map(x => h('div', { key: x.id, style: { display: 'flex', flexDirection: 'column', gap: 3 } },
           h('div', { style: { display: 'flex', gap: 6, fontSize: 12 } },
-            h('span', { style: { width: 7, height: 7, borderRadius: 2, background: SRC[x.id].color, marginTop: 4 } }),
-            h('span', { style: { flex: 1 } }, x.label),
-            h('span', { style: { color: 'var(--ui-text-secondary)', fontVariantNumeric: 'tabular-nums' } }, fmtNum(x.tokens)),
-            h('span', { style: { width: 58, textAlign: 'right', ...S.faint } }, x.requests + ' calls')),
-          h(ShareBar, { value: x.tokens, max: maxSrc, color: SRC[x.id].color }),
+            h('span', { 'aria-hidden': 'true', style: { width: 7, height: 7, borderRadius: 2, background: srcOf(x.id).color, marginTop: 4 } }),
+            h('span', { style: { flex: 1 } }, srcOf(x.id).label),
+            h('span', { style: { color: SECONDARY, fontVariantNumeric: 'tabular-nums' } }, fmtNum(x.tokens)),
+            h('span', { style: { width: 58, textAlign: 'right', ...S.faint } }, fmtNum(x.requests) + ' calls')),
+          h(ShareBar, { value: x.tokens, max: maxSrc, color: srcOf(x.id).color }),
           h('div', { style: S.faint }, 'in ' + fmtNum(x.input) + ' | out ' + fmtNum(x.output) +
             ' | cache read ' + fmtNum(x.cache_read) + ' | cache write ' + fmtNum(x.cache_write)))),
         sources.length ? null : h('div', { style: S.faint }, 'No tracked source on this day.')),
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 } },
         h('div', { style: S.faint }, 'By model'),
-        models.length === 0 ? h('div', { style: S.faint }, 'No models on this day.') : models.slice(0, 12).map((m, i) =>
-          h('div', { key: m.src + m.model + i, style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+        models.length === 0 ? h('div', { style: S.faint }, 'No models on this day.') : visibleModels.map((m, i) =>
+          h('div', { key: m.src + '|' + m.model + '|' + i, style: { display: 'flex', flexDirection: 'column', gap: 2 } },
             h('div', { style: { display: 'flex', gap: 6, fontSize: 12 } },
-              h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: m.model }, m.model),
+              h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: m.model }, m.model),
               h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, fmtNum(m.tokens)),
               h('span', { title: m.speed && m.speed.calls ? (m.speed.tps == null ? 'only ' + m.speed.calls + ' timed call(s), too few for a rate' : 'measured over ' + m.speed.calls + ' calls') : 'no timing logged',
-                style: { width: 52, textAlign: 'right', color: m.speed && m.speed.tps != null ? 'var(--ui-text-secondary)' : 'var(--ui-text-quaternary)', fontVariantNumeric: 'tabular-nums' } }, fmtTps(m.speed && m.speed.tps) || '-'),
-              h('span', { style: { width: 54, textAlign: 'right', ...S.faint } }, m.requests + ' calls')),
-            h(ShareBar, { value: m.tokens, max: maxModel, color: SRC[m.src].color }))))),
+                style: { width: 52, textAlign: 'right', color: m.speed && m.speed.tps != null ? SECONDARY : QUATERNARY, fontVariantNumeric: 'tabular-nums' } }, fmtTps(m.speed && m.speed.tps) || '-'),
+              h('span', { style: { width: 54, textAlign: 'right', ...S.faint } }, fmtNum(m.requests) + ' calls')),
+            h(ShareBar, { value: m.tokens, max: maxModel, color: srcOf(m.src).color }))),
+        models.length > DAY_MODEL_PREVIEW
+          ? h(Button, { variant: 'ghost', size: 'xs', onClick: () => setShowAllModels(v => !v), style: { alignSelf: 'flex-start', marginTop: 2 } },
+            showAllModels ? 'Show fewer' : 'Show all ' + models.length + ' models')
+          : null)),
     detail && detail.hours ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
       h('div', { style: S.faint }, 'Through the day'),
       h(HourStrip, { hours: detail.hours, peak })) : null)
 }
 
-function SortHead({ label, k, sort, setSort, width, align }) {
-  const on = sort.key === k
-  return h('div', {
-    role: 'button', onClick: () => setSort(on ? { key: k, dir: sort.dir === 'asc' ? 'desc' : 'asc' } : { key: k, dir: 'desc' }),
-    style: { width, flex: width ? undefined : 2, textAlign: align || 'left', fontSize: 11, fontWeight: 600, cursor: 'pointer', color: on ? 'var(--ui-text-primary)' : 'var(--ui-text-quaternary)', userSelect: 'none' }
-  }, label + (on ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''))
+const MODEL_COLS = [
+  { k: 'model', label: 'Model', sort: true, grow: true },
+  { k: 'src', label: 'Source', width: 96, narrowHide: true },
+  { k: 'requests', label: 'Calls', width: 58, align: 'right', sort: true },
+  { k: 'tokens', label: 'Tokens', width: 70, align: 'right', sort: true },
+  { k: 'tps', label: 't/s', width: 56, align: 'right', sort: true, narrowHide: true },
+  { k: 'cost', label: 'Est. $', width: 72, align: 'right', sort: true }
+]
+
+function colStyle(col) {
+  if (col.grow) return { flex: '1 1 0', minWidth: 0, overflow: 'hidden' }
+  return { width: col.width, flex: 'none', minWidth: 0, textAlign: col.align || 'left' }
 }
 
-function UsageTab({ data, range, setRange, enabled, setEnabled, loading }) {
-  const [sort, setSort] = useState({ key: 'tokens', dir: 'desc' })
+function HeadCell({ col, sort, setSort }) {
+  if (!col.sort) {
+    return h('div', { role: 'columnheader', style: { ...colStyle(col), fontSize: 11, fontWeight: 600, color: QUATERNARY } }, col.label)
+  }
+  const on = sort.key === col.k
+  const dirNext = on ? (sort.dir === 'asc' ? 'desc' : 'asc') : (col.k === 'model' ? 'asc' : 'desc')
+  return h('div', {
+    role: 'columnheader',
+    'aria-sort': on ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none',
+    style: colStyle(col)
+  },
+    h('button', {
+      type: 'button',
+      onClick: () => setSort({ key: col.k, dir: dirNext }),
+      style: { ...S.sortBtn, textAlign: col.align || 'left', color: on ? TEXT : QUATERNARY }
+    }, col.label, h('span', { 'aria-hidden': 'true' }, on ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '')))
+}
+
+function BodyCell({ col, m }) {
+  const style = { ...colStyle(col), fontVariantNumeric: 'tabular-nums' }
+  if (col.k === 'model') return h('div', { role: 'cell', style: { ...style, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: m.model }, m.model)
+  if (col.k === 'src') {
+    return h('div', { role: 'cell', style: { ...style, fontSize: 11, color: SECONDARY, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+      h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: srcOf(m.src).color, marginRight: 5 } }),
+      srcOf(m.src).label)
+  }
+  if (col.k === 'requests') return h('div', { role: 'cell', style }, fmtNum(m.requests))
+  if (col.k === 'tokens') return h('div', { role: 'cell', style }, fmtNum(m.tokens))
+  if (col.k === 'tps') {
+    const title = m.speed && m.speed.calls
+      ? (m.speed.tps == null ? 'only ' + m.speed.calls + ' timed call(s), too few for a rate' : 'measured over ' + m.speed.calls + ' calls (' + fmtNum(m.speed.tokens) + ' output tokens in ' + fmtNum(m.speed.seconds) + 's)')
+      : 'no timing logged for this model'
+    return h('div', { role: 'cell', title, style: { ...style, color: m.tps == null ? QUATERNARY : SECONDARY } }, fmtTps(m.tps) || '-')
+  }
+  const c = costCell(m)
+  return h('div', { role: 'cell', style: { ...style, color: SECONDARY } },
+    h(Tip, { label: c.note }, h('span', { style: { cursor: c.note ? 'help' : undefined } }, c.text)))
+}
+
+function ModelTable({ models, sort, setSort, narrow }) {
+  const [showAll, setShowAll] = useState(false)
+  const visible = showAll ? models : models.slice(0, MODEL_PREVIEW)
+  const cols = MODEL_COLS.filter(c => !(narrow && c.narrowHide))
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 } },
+    h('div', { role: 'table', 'aria-label': 'Models', style: { display: 'flex', flexDirection: 'column', minWidth: 0 } },
+      h('div', { role: 'rowgroup' },
+        h('div', { role: 'row', style: { ...S.tableRow, borderBottom: line } },
+          cols.map(c => h(HeadCell, { key: c.k, col: c, sort, setSort })))),
+      h('div', { role: 'rowgroup' },
+        visible.map((m, i) => h('div', { key: m.src + '|' + m.model + '|' + i, role: 'row', style: S.tableRow },
+          cols.map(c => h(BodyCell, { key: c.k, col: c, m }))))) ),
+    models.length > MODEL_PREVIEW
+      ? h(Button, { variant: 'ghost', size: 'xs', onClick: () => setShowAll(v => !v), style: { alignSelf: 'flex-start' } },
+        showAll ? 'Show fewer' : 'Show all ' + models.length + ' models')
+      : null)
+}
+
+// What the "How this is counted" disclosure says. Grok is mentioned only when it is active.
+function countNotes(data, active) {
+  const notes = ['Speed is output tokens over the model time each tool records.']
+  if (active.includes('hermes')) notes.push("Hermes calls are timed by this plugin's own hook, which starts recording from the first call after a restart.")
+  if (active.includes('claude')) notes.push('Claude Code is timed per call from its session log.')
+  if (active.includes('grok')) notes.push('Grok CLI logs every call.')
+  const cov = data.coverage || {}
+  if (active.length) {
+    notes.push('Counts come from local logs: ' + active.map(id => {
+      const c = cov[id]
+      return srcOf(id).label + ' ' + (c && c.first ? c.first.slice(0, 10) + ' to ' + String(c.last || '').slice(0, 10) : 'none')
+    }).join('; ') + '.')
+  }
+  notes.push('A session left open for several days is spread across its active days by message volume.')
+  const untracked = (data.not_tracked || []).filter(n => active.includes('grok') || !/grok/i.test(String(n.name) + ' ' + String(n.why)))
+  if (untracked.length) notes.push('Not tracked: ' + untracked.map(n => n.name + ' (' + n.why + ')').join('; ') + '.')
+  notes.push('Dollar figures are list-price estimates; subscriptions are not billed per token.')
+  return notes
+}
+
+function UsageTab({ data, range, setRange, enabled, setEnabled, sort, setSort, loading, narrow, problems }) {
   const [pick, setPick] = useState(null)
-  const view = useUsageView(data, enabled, sort)
-  const detail = (data && data.day_detail) || {}
-  const latest = view ? [...view.days].reverse().find(d => d.tokens > 0) : null
-  const shown = pick || (latest && latest.date)
-  if (!view) return h('div', { style: S.muted }, loading ? 'Reading usage from this PC...' : 'No usage data yet.')
+  const [showCount, setShowCount] = useState(false)
+  const active = activeSourcesOf(data)
+  const problemList = problems.map(p => h(Problem, { key: p.key, text: p.text, hint: p.hint }))
+  if (!data) {
+    return h('div', { style: S.column }, ...problemList,
+      loading ? h(Skeletons, { text: READING_LOGS }) : h('div', { style: S.muted }, 'No usage data yet.'))
+  }
+  const view = buildUsageView(data, enabled, sort)
+  const detail = data.day_detail || {}
+  const latest = [...view.days].reverse().find(d => d.tokens > 0)
+  const shown = pick || (latest ? latest.date : null)
   const toggle = id => {
     const next = new Set(enabled)
-    if (next.has(id)) { if (next.size > 1) next.delete(id) } else next.add(id)
+    if (next.has(id)) {
+      // never switch off the last active source
+      if (active.some(x => x !== id && next.has(x))) next.delete(id)
+    } else next.add(id)
     setEnabled(next)
   }
+  const cacheShareOf = view.fresh + view.cacheRead > 0 ? Math.round(view.cacheRead / (view.fresh + view.cacheRead) * 100) : null
+  const money = view.unpriced > 0 ? fmtMoney(view.cost) + '+' : fmtMoney(view.cost)
+  const sp = view.speed || {}
 
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-    h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
-      ...[7, 30, 90].map(n => h(Btn, { key: n, active: range === n, onClick: () => setRange(n) }, n + ' days')),
-      h('span', { style: { width: 10 } }),
-      ...SOURCES.map(s => h(Btn, { key: s.id, active: enabled.has(s.id), onClick: () => toggle(s.id), title: 'Include or exclude ' + s.label },
-        h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: s.color, marginRight: 6, opacity: enabled.has(s.id) ? 1 : 0.3 } }), s.label))),
-    h('div', { style: S.tiles },
-      h(Tile, { label: 'Tokens, last ' + range + 'd', value: fmtNum(view.total.tokens), sub: 'input, output and cache' }),
-      h(Tile, { label: 'API calls', value: fmtNum(view.total.requests), sub: 'in this range' }),
-      h(Tile, { label: 'Est. value', value: fmtMoney(view.total.cost), sub: 'at list API prices' }),
-      h(Tile, { label: 'All time', value: fmtNum(data.periods.all.tokens), sub: fmtMoney(data.periods.all.cost) + ' est.' }),
-      h(Tile, { label: 'Avg speed', value: fmtTps(view.speed && view.speed.tps) || 'n/a',
-        sub: view.speed && view.speed.calls ? 'over ' + fmtNum(view.speed.calls) + ' timed calls' : 'no timed calls yet' })),
-    h('div', { style: S.card },
-      h('div', { style: S.faint }, "Tokens per day (click a bar for that day's breakdown)"),
-      h(StackChart, { days: view.days, selected: shown, onPick: d => setPick(d === shown && pick ? null : d) }),
+  return h('div', { style: S.column },
+    ...problemList,
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+      h(SegmentedControl, {
+        options: RANGES.map(n => ({ id: String(n), label: n + ' days' })),
+        value: String(range),
+        onChange: id => setRange(Number(id))
+      }),
+      active.length > 1 ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+        active.map(id => h(Button, {
+          key: id,
+          variant: enabled.has(id) ? 'secondary' : 'ghost',
+          size: 'xs',
+          'aria-pressed': enabled.has(id),
+          title: 'Include or exclude ' + srcOf(id).label,
+          onClick: () => toggle(id)
+        },
+          h('span', { 'aria-hidden': 'true', style: { display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: srcOf(id).color, marginRight: 6, opacity: enabled.has(id) ? 1 : 0.35 } }),
+          srcOf(id).label))) : null),
+    h('div', { style: S.figures },
+      h(Figure, { label: 'Fresh tokens', value: fmtNum(view.fresh), sub: 'input, output and cache writes' }),
+      h(Figure, { label: 'Cache reads', value: fmtNum(view.cacheRead), sub: cacheShareOf != null ? cacheShareOf + '% of tokens' : null }),
+      h(Figure, { label: 'API calls', value: fmtNum(view.calls), sub: 'in this range' }),
+      h(Figure, { label: 'List-price value', value: money, sub: 'not money spent' }),
+      h(Figure, { label: 'Avg speed', value: fmtTps(sp.tps) || 'n/a', sub: sp.calls ? fmtNum(sp.calls) + ' timed calls' : 'no timed calls yet' })),
+    h(Section, { title: 'Tokens per day' },
+      h('div', { style: S.quiet }, "Click a bar for that day's breakdown. Arrow keys move between days."),
+      h(StackChart, { days: view.days, selected: shown, onPick: setPick }),
       shown ? h(DayDetail, {
-        date: shown, detail: detail[shown], enabled, rangeTokens: view.total.tokens,
+        key: shown,
+        date: shown,
+        detail: detail[shown],
+        enabled,
+        rangeTokens: view.total.tokens,
         onClear: pick ? () => setPick(null) : null
       }) : null),
-    h('div', { style: S.card },
-      h('div', { style: S.faint }, 'By model (click a header to sort)'),
-      h('div', { style: { display: 'flex', gap: 8, padding: '2px 0', borderBottom: line } },
-        h(SortHead, { label: 'Model', k: 'model', sort, setSort }),
-        h('div', { style: { width: 86, fontSize: 11, fontWeight: 600, color: 'var(--ui-text-quaternary)' } }, 'Source'),
-        h(SortHead, { label: 'Calls', k: 'requests', sort, setSort, width: 58, align: 'right' }),
-        h(SortHead, { label: 'Tokens', k: 'tokens', sort, setSort, width: 70, align: 'right' }),
-        h(SortHead, { label: 't/s', k: 'tps', sort, setSort, width: 56, align: 'right' }),
-        h(SortHead, { label: 'Est. $', k: 'cost', sort, setSort, width: 64, align: 'right' })),
-      view.models.length === 0 ? h('div', { style: S.faint }, 'Nothing in this range.') : view.models.slice(0, 25).map((m, i) =>
-        h('div', { key: m.src + m.model + i, style: { display: 'flex', gap: 8, alignItems: 'center', padding: '2px 0', fontSize: 12 } },
-          h('div', { style: { flex: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: m.model }, m.model),
-          h('div', { style: { width: 86, fontSize: 11, color: 'var(--ui-text-secondary)' } }, h('span', { style: { display: 'inline-block', width: 7, height: 7, borderRadius: 2, background: SRC[m.src].color, marginRight: 5 } }), SRC[m.src].label),
-          h('div', { style: { width: 58, textAlign: 'right' } }, fmtNum(m.requests)),
-          h('div', { style: { width: 70, textAlign: 'right' } }, fmtNum(m.tokens)),
-          h('div', { title: m.speed && m.speed.calls ? (m.speed.tps == null ? 'only ' + m.speed.calls + ' timed call(s), too few for a rate' : 'measured over ' + m.speed.calls + ' calls (' + fmtNum(m.speed.tokens) + ' output tokens in ' + fmtNum(m.speed.seconds) + 's)') : 'no timing logged for this model',
-            style: { width: 56, textAlign: 'right', color: m.tps == null ? 'var(--ui-text-quaternary)' : 'var(--ui-text-secondary)', fontVariantNumeric: 'tabular-nums' } }, fmtTps(m.tps) || '-'),
-          h('div', { style: { width: 64, textAlign: 'right', color: 'var(--ui-text-secondary)' } }, fmtMoney(m.cost))))),
-    h('div', { style: S.card },
-      h('div', { style: S.faint }, 'Token mix by source, last ' + range + ' days'),
-      ...(data.by_source || []).filter(s => enabled.has(s.id)).map(s => {
-        const mix = [['input', s.input], ['output', s.output], ['cache read', s.cache_read], ['cache write', s.cache_write]]
-        return h('div', { key: s.id, style: { display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' } },
-          h('strong', { style: { width: 96 } }, s.label),
-          ...mix.map(([k, v]) => h('span', { key: k, style: { color: 'var(--ui-text-secondary)' } }, k + ' ' + fmtNum(v))),
-          s.reasoning ? h('span', { style: S.faint }, '(' + fmtNum(s.reasoning) + ' reasoning, included in output)') : null)
-      })),
-    h('div', { style: S.faint },
-      'Speed is output tokens over the model time each tool records: Grok CLI logs every call, Claude Code is timed per call from its session log, and Hermes calls are timed by this plugin\'s own hook, which starts recording from the first call after a restart. Counts come from local logs: ' + SOURCES.map(s => {
-        const c = data.coverage[s.id]
-        return s.label + ' ' + (c && c.first ? c.first.slice(0, 10) + ' to ' + c.last.slice(0, 10) : 'none')
-      }).join('; ') + '. A session left open for several days is spread across its active days by message volume. Not tracked: ' + (data.not_tracked || []).map(n => n.name + ' (' + n.why + ')').join('; ') + '. Claude and Grok dollar figures are list-price estimates; subscriptions are not billed per token.'))
+    h(Section, { title: 'Models' },
+      view.models.length
+        ? h(ModelTable, { models: view.models, sort, setSort, narrow })
+        : h('div', { style: S.muted }, 'Nothing in this range.')),
+    h(Disclosure, { label: 'How this is counted', open: showCount, onToggle: () => setShowCount(v => !v), controls: 'usage-count-notes' },
+      h('div', { id: 'usage-count-notes', style: { display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 } },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          view.sources.map(s => h('div', { key: s.id, style: { display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12, alignItems: 'baseline' } },
+            h('strong', { style: { minWidth: 96 } }, srcOf(s.id).label),
+            ...[['input', s.input], ['output', s.output], ['cache read', s.cache_read], ['cache write', s.cache_write]]
+              .map(([k, v]) => h('span', { key: k, style: { color: SECONDARY } }, k + ' ' + fmtNum(v))),
+            s.reasoning ? h('span', { style: S.faint }, '(' + fmtNum(s.reasoning) + ' reasoning, included in output)') : null))),
+        ...countNotes(data, active).map((t, i) => h('div', { key: i, style: S.muted }, t)))))
 }
 
 // ── Overview ────────────────────────────────────────────────────────────────
 
-function OverviewTab({ plans, data, setTab }) {
-  const p = (data && data.periods) || null
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-    p ? h('div', { style: S.tiles },
-      h(Tile, { label: 'Today', value: fmtNum(p.today.tokens), sub: p.today.requests + ' calls, ' + fmtMoney(p.today.cost) + ' est.' }),
-      h(Tile, { label: 'Last 7 days', value: fmtNum(p.d7.tokens), sub: fmtMoney(p.d7.cost) + ' est.' }),
-      h(Tile, { label: 'Last 30 days', value: fmtNum(p.d30.tokens), sub: fmtMoney(p.d30.cost) + ' est.' }),
-      h(Tile, { label: 'All time', value: fmtNum(p.all.tokens), sub: fmtMoney(p.all.cost) + ' est.' })) : null,
-    h('div', { style: S.title }, 'Quota right now'),
-    plans.length ? h('div', { style: S.grid }, plans.map(pl => h(PlanCard, { key: pl.key, plan: pl, compact: true })))
-      : h('div', { style: S.muted }, 'No signed-in subscriptions found.'),
-    data ? h('div', { style: S.card },
-      h('div', { style: S.faint }, 'Share of tokens, last 30 days'),
-      ...(data.by_source || []).map(s => {
-        const total = data.by_source.reduce((a, x) => a + x.tokens, 0) || 1
-        return h('div', { key: s.id, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } },
-          h('span', { style: { width: 96 } }, s.label),
-          h('div', { style: { flex: 1, height: 6, borderRadius: 3, background: 'var(--ui-stroke-secondary)', overflow: 'hidden' } },
-            h('div', { style: { width: (s.tokens / total * 100).toFixed(1) + '%', height: '100%', background: SRC[s.id].color } })),
-          h('span', { style: { width: 130, textAlign: 'right', color: 'var(--ui-text-secondary)' } }, fmtNum(s.tokens) + ' · ' + fmtMoney(s.cost)))
-      }),
-      h(Btn, { onClick: () => setTab('usage'), style: { alignSelf: 'flex-start' } }, 'Open usage details')) : null)
+const PERIODS = [['Today', 'today'], ['7 days', 'd7'], ['30 days', 'd30'], ['All time', 'all']]
+
+function OverviewTab({ view, usage, problems, subsLoading, usageLoading, onHide, onShow }) {
+  const [openNoQuota, setOpenNoQuota] = useState(false)
+  const [openHidden, setOpenHidden] = useState(false)
+  const anyTick = view.quota.some(e => e.current.some(w => elapsedShare(w) != null))
+  const hasPeriods = !!(usage && usage.periods)
+  return h('div', { style: S.column },
+    h('p', { style: S.headline }, headlineOf(view, subsLoading)),
+    ...problems.map(p => h(Problem, { key: p.key, text: p.text, hint: p.hint })),
+    h(Section, { title: 'Quota' },
+      subsLoading && !view.quota.length
+        ? h(Skeletons, {})
+        : view.quota.length
+          ? view.quota.map((e, i) => h('div', {
+            key: e.key,
+            style: { display: 'flex', flexDirection: 'column', minWidth: 0, paddingTop: i ? 14 : 0, borderTop: i ? line : 'none' }
+          }, h(ProviderBlock, { entry: e, onHide: () => onHide(e.key) })))
+          : h('div', { style: S.muted }, 'No subscription reports quota right now.'),
+      anyTick ? h('div', { style: S.quiet }, 'The mark on a bar shows how much of the window has passed.') : null),
+    hasPeriods
+      ? h(Section, { title: 'Tokens' },
+        h('div', { style: S.figures },
+          PERIODS.map(([label, k]) => {
+            const p = usage.periods[k] || {}
+            const share = cacheShare(p)
+            return h(Figure, { key: k, label, value: fmtNum(p.tokens), sub: 'tokens' + (share != null ? ', ' + share + '% cache reads' : '') })
+          })))
+      : usageLoading ? h(Section, { title: 'Tokens' }, h(Skeletons, { text: READING_LOGS })) : null,
+    view.noQuota.length
+      ? h(Disclosure, {
+        label: 'Connected, no quota data (' + view.noQuota.length + ')',
+        open: openNoQuota, onToggle: () => setOpenNoQuota(v => !v), controls: 'overview-no-quota'
+      },
+        h('div', { id: 'overview-no-quota', style: S.wrapLine },
+          view.noQuota.map(e => h('span', { key: e.key, style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
+            h('span', { style: { color: SECONDARY } }, e.name),
+            h(Button, { variant: 'ghost', size: 'xs', 'aria-label': 'Hide ' + e.name, onClick: () => onHide(e.key) }, 'Hide')))))
+      : null,
+    view.hidden.length
+      ? h(Disclosure, {
+        label: 'Hidden (' + view.hidden.length + ')',
+        open: openHidden, onToggle: () => setOpenHidden(v => !v), controls: 'overview-hidden'
+      },
+        h('div', { id: 'overview-hidden', style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+          view.hidden.map(e => h('div', { key: e.key, style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 } },
+            h('span', { style: { flex: 1, minWidth: 0, color: SECONDARY } }, e.name),
+            h(Button, { variant: 'secondary', size: 'xs', 'aria-label': 'Show ' + e.name, onClick: () => onShow(e.key) }, 'Show')))))
+      : null)
 }
 
 // ── Page ────────────────────────────────────────────────────────────────────
 
+// Both the page and the chip call this, and get the same model for the same data.
+// The usage query keeps the last good payload while a new range loads.
 function useSubData(range) {
   const subsQ = useQuery({ queryKey: [PLUGIN_ID, 'subs'], queryFn: () => apiCtx.rest('/subscriptions'), refetchInterval: REFRESH_MS, retry: 1 })
   const liveQ = useQuery({ queryKey: [PLUGIN_ID, 'live'], queryFn: () => apiCtx.rest('/refresh', { method: 'POST', timeoutMs: 45000 }), refetchInterval: LIVE_MS, retry: 1 })
   const usageQ = useQuery({ queryKey: [PLUGIN_ID, 'usage', range], queryFn: () => apiCtx.rest('/usage?days=' + range), refetchInterval: USAGE_MS, retry: 1 })
+  const hidden = useValue($hidden)
   const lastUsage = useRef(null)
   if (usageQ.data) lastUsage.current = usageQ.data
-  const plans = useMemo(() => mergePlans(subsQ.data, liveQ.data), [subsQ.data, liveQ.data])
-  return { subsQ, liveQ, usageQ, usage: usageQ.data || lastUsage.current, plans }
-}
-
-function Page() {
-  const stored = (k, d) => { try { const v = apiCtx && apiCtx.storage ? apiCtx.storage.get(k, d) : d; return v == null ? d : v } catch (e) { return d } }
-  const [tab, setTabState] = useState(() => stored('tab', 'overview'))
-  const [range, setRangeState] = useState(() => stored('range', 30))
-  const [enabled, setEnabled] = useState(() => new Set(SOURCES.map(s => s.id)))
-  const [busy, setBusy] = useState(false)
-  const [checked, setChecked] = useState(null)
-  const setTab = t => { setTabState(t); try { apiCtx.storage.set('tab', t) } catch (e) {} }
-  const setRange = n => { setRangeState(n); try { apiCtx.storage.set('range', n) } catch (e) {} }
-  const { subsQ, liveQ, usageQ, usage: rawUsage, plans } = useSubData(range)
+  const rawUsage = usageQ.data || lastUsage.current
   // An older backend (loaded before core.py existed) returns a different shape.
   const staleBackend = !!rawUsage && !rawUsage.periods
   const usage = staleBackend ? null : rawUsage
+  const model = buildPageModel({ subsQ, liveQ, usageQ, usage, staleBackend, hidden })
+  return { subsQ, liveQ, usageQ, usage, hidden, model }
+}
 
+// Storage writes can fail when the store is full or blocked; the value still applies this session.
+function storeGet(key, fallback) {
+  const v = apiCtx && apiCtx.storage ? apiCtx.storage.get(key, fallback) : fallback
+  return v == null ? fallback : v
+}
+
+function storeSet(key, value) {
+  if (!apiCtx || !apiCtx.storage) return
+  try { apiCtx.storage.set(key, value) } catch (e) { /* the in-memory state still applies */ }
+}
+
+const readTab = v => (v === 'usage' ? 'usage' : 'overview')
+const readRange = v => (RANGES.includes(Number(v)) ? Number(v) : 30)
+const readSort = v => (v && SORT_KEYS.includes(v.key) && (v.dir === 'asc' || v.dir === 'desc') ? { key: v.key, dir: v.dir } : DEFAULT_SORT)
+const readSubs = v => {
+  const list = Array.isArray(v) ? v.filter(x => typeof x === 'string') : []
+  return list.length ? list : null
+}
+
+function Page() {
+  const [tab, setTabState] = useState(() => readTab(storeGet('tab', 'overview')))
+  const [range, setRangeState] = useState(() => readRange(storeGet('range', 30)))
+  const [sort, setSortState] = useState(() => readSort(storeGet('usage_sort', null)))
+  const [enabled, setEnabled] = useState(() => new Set(SOURCES.map(s => s.id)))
+  const [busy, setBusy] = useState(false)
+  const [refreshError, setRefreshError] = useState(null)
+  const [narrow, setNarrow] = useState(false)
+  const rootRef = useRef(null)
+
+  const { subsQ, liveQ, usageQ, usage, hidden, model } = useSubData(range)
+  const problems = refreshError ? [{ key: 'refresh', text: 'Refresh failed: ' + refreshError + '.' }, ...model.problems] : model.problems
+
+  useEffect(() => {
+    const el = rootRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) setNarrow(entry.contentRect.width < NARROW_PX)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const setTab = t => { setTabState(t); storeSet('tab', t) }
+  const setRange = n => { setRangeState(n); storeSet('range', n) }
+  const setSort = s => { setSortState(s); storeSet('usage_sort', s) }
+  const setHidden = next => { $hidden.set(next); storeSet(HIDDEN_KEY, [...next]) }
+  const hideProvider = key => setHidden(new Set([...hidden, key]))
+  const showProvider = key => { const next = new Set(hidden); next.delete(key); setHidden(next) }
+
+  // The only place that asks the backend to re-check providers now, bypassing its cache.
   const refresh = useCallback(async () => {
     setBusy(true)
+    setRefreshError(null)
     try {
       const live = await apiCtx.rest('/refresh?force=true', { method: 'POST', timeoutMs: 45000 })
       queryClient.setQueryData([PLUGIN_ID, 'live'], live)
       await Promise.allSettled([subsQ.refetch(), usageQ.refetch()])
     } catch (e) {
-      /* the banner below reports a failed poll */
+      setRefreshError(txt(e && e.message))
     }
-    setChecked(new Date())
     setBusy(false)
   }, [subsQ, usageQ])
 
-  const live = plans.filter(p => p.live).length
-  const failed = liveQ.data && liveQ.data.errors && liveQ.data.errors.length ? liveQ.data.errors : []
-  const tabs = [['overview', 'Overview'], ['usage', 'Usage'], ['plans', 'Plans']]
-  return h('div', { style: S.page },
-    h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' } },
-      h('h1', { style: { fontSize: 18, fontWeight: 600, margin: 0 } }, 'AI Subscriptions'),
-      h('span', { style: S.muted }, 'plans, live quota and token usage across this PC')),
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', borderBottom: line, paddingBottom: 8 } },
-      ...tabs.map(([id, label]) => h('button', {
-        key: id, type: 'button', role: 'tab', 'aria-selected': tab === id, onClick: () => setTab(id),
-        style: { fontSize: 13, padding: '4px 12px', cursor: 'pointer', background: 'transparent', border: 'none', borderBottom: tab === id ? '2px solid var(--ui-accent)' : '2px solid transparent', color: tab === id ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)', fontWeight: tab === id ? 600 : 400 }
-      }, label)),
-      h('span', { style: { flex: 1 } }),
-      h('span', { style: S.faint }, checked ? 'checked ' + fmtClock(checked) + ', ' + live + ' live' : (live ? live + ' live' : 'checking...')),
-      h(Btn, { onClick: refresh, disabled: busy }, busy ? 'Refreshing...' : 'Refresh')),
-    staleBackend ? h('div', { style: { ...S.muted, ...S.card } }, 'The Hermes backend is still running the previous plugin code, so usage across Claude Code and Grok is not available yet. Quit and reopen Hermes once; after that, backend changes load without a restart.') : null,
-    liveQ.isError ? h('div', { style: { ...S.muted, ...S.card } }, 'Live poll failed: ' + String((liveQ.error && liveQ.error.message) || 'unknown') + '. Showing cached values.') : null,
-    failed.length ? h('div', { style: S.faint }, 'Not live: ' + failed.map(f => (NAMES[f.provider] || f.provider) + ' (' + f.error + ')').join('; ')) : null,
-    tab === 'overview' ? h(OverviewTab, { plans, data: usage, setTab }) : null,
-    tab === 'usage' ? h(UsageTab, { data: usage, range, setRange, enabled, setEnabled, loading: usageQ.isLoading }) : null,
-    tab === 'plans' ? h('div', { style: S.grid }, plans.map(p => h(PlanCard, { key: p.key, plan: p, compact: false }))) : null)
+  const checkedAt = fmtClock(liveQ.data && liveQ.data.generated_at)
+  const checkedText = checkedAt ? 'checked ' + checkedAt : (busy || liveQ.isLoading ? 'checking...' : 'not checked yet')
+
+  return h('div', { ref: rootRef, style: S.page },
+    h('div', { style: S.column },
+      h('div', { style: S.header },
+        h('h1', { style: S.h1 }, 'AI Subscriptions'),
+        h(SegmentedControl, { options: TABS, value: tab, onChange: setTab }),
+        h('span', { style: { flex: 1 } }),
+        h('span', { style: S.faint }, checkedText),
+        h(Button, { variant: 'secondary', size: 'xs', loading: busy, onClick: refresh }, 'Refresh')),
+      tab === 'usage'
+        ? h(UsageTab, {
+          data: usage, range, setRange, enabled, setEnabled, sort, setSort,
+          loading: usageQ.isLoading && !usage, narrow, problems
+        })
+        : h(OverviewTab, {
+          view: model.view,
+          usage,
+          problems,
+          subsLoading: subsQ.isLoading && !subsQ.data,
+          usageLoading: usageQ.isLoading && !usage,
+          onHide: hideProvider,
+          onShow: showProvider
+        })))
 }
 
 // ── Status bar chip ─────────────────────────────────────────────────────────
 
-const SHORT = { anthropic: 'Claude', 'xai-oauth': 'Grok', nous: 'Nous', copilot: 'Copilot', 'openai-codex': 'Codex' }
-
-function worstOf(plan) {
-  let w = null
-  for (const x of plan.windows) if (x.used_percent != null && (!w || x.used_percent > w.used_percent)) w = x
-  return w
-}
-
 function useChipPrefs() {
-  const read = (k, d) => { try { const v = apiCtx && apiCtx.storage ? apiCtx.storage.get(k, d) : d; return v == null ? d : v } catch (e) { return d } }
-  const [subs, setSubsState] = useState(() => { const v = read('chip_subs', null); return Array.isArray(v) && v.length ? v : null })
-  const [tokens, setTokensState] = useState(() => read('chip_tokens', true) !== false)
-  const save = (k, v) => { try { apiCtx.storage.set(k, v) } catch (e) {} }
+  const [subs, setSubsState] = useState(() => readSubs(storeGet('chip_subs', null)))
+  const [tokens, setTokensState] = useState(() => storeGet('chip_tokens', true) !== false)
   return {
     subs, tokens,
-    setSubs: v => { const next = v && v.length ? v : null; setSubsState(next); save('chip_subs', next) },
-    setTokens: v => { setTokensState(v); save('chip_tokens', v) }
+    setSubs: v => { const next = v && v.length ? v : null; setSubsState(next); storeSet('chip_subs', next) },
+    setTokens: v => { setTokensState(v); storeSet('chip_tokens', v) }
   }
 }
 
-function Check({ checked, onChange, label, sub, disabled }) {
-  return h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.5 : 1, fontSize: 12 } },
-    h('input', { type: 'checkbox', checked, disabled, onChange: e => onChange(e.target.checked), style: { accentColor: 'var(--ui-accent)', margin: 0 } }),
-    h('span', { style: { flex: 1, fontWeight: 600 } }, label),
+function useStoredFlag(key) {
+  const [on, setOn] = useState(() => storeGet(key, false) === true)
+  return [on, v => { setOn(v); storeSet(key, v) }]
+}
+
+function Check({ checked, onChange, label, sub }) {
+  return h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 12 } },
+    h('input', { type: 'checkbox', checked, onChange: e => onChange(e.target.checked), style: { accentColor: 'var(--ui-accent)', margin: 0 } }),
+    h('span', { style: { flex: 1, fontWeight: 600, minWidth: 0 } }, label),
     sub ? h('span', { style: S.faint }, sub) : null)
 }
 
 function Chip() {
   const [open, setOpen] = useState(false)
-  const { plans, usage } = useSubData(7)
+  const sub = useSubData(7)
+  const { view } = sub.model
   const prefs = useChipPrefs()
-  const today = usage && usage.periods ? usage.periods.today : null
-  const withNumbers = plans.filter(p => worstOf(p))
-  const chosen = prefs.subs ? withNumbers.filter(p => prefs.subs.includes(p.key)) : []
-  const shown = chosen.length ? chosen : null
-  const worst = tightest(plans)
-  const parts = shown ? shown.map(p => ({ name: SHORT[p.key] || p.name, used: worstOf(p).used_percent })) : (worst ? [{ name: null, used: worst.used }] : [])
-  const topUsed = parts.length ? Math.max(...parts.map(x => x.used)) : null
-  const label = (parts.length ? parts.map(x => (x.name ? x.name + ' ' : '') + Math.round(x.used) + '%').join(' · ') : 'usage') + (prefs.tokens && today ? ' · ' + fmtNum(today.tokens) : '')
+  const [showSettings, setShowSettings] = useStoredFlag('chip_settings_open')
+  const today = sub.usage && sub.usage.periods ? sub.usage.periods.today : null
+  const model = chipModel(view, prefs.subs || [])
+  const label = (model.parts.length ? model.parts.join(' · ') + (model.more ? ' · +' + model.more : '') : 'usage') +
+    (prefs.tokens && today ? ' · ' + fmtNum(today.tokens) : '')
   const trigger = h('button', {
-    type: 'button', 'aria-label': 'AI subscription usage',
-    title: shown ? shown.map(p => p.name + ' ' + Math.round(worstOf(p).used_percent) + '% (' + worstOf(p).label + ')').join('; ') : (worst ? worst.provider + ' ' + worst.label + ' ' + Math.round(worst.used) + '% used (tightest)' : 'AI subscription usage'),
-    style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '0 6px', height: '100%', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '0.6875rem', color: 'var(--ui-text-tertiary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
-  }, h('span', { style: { width: 7, height: 7, borderRadius: '50%', background: tone(topUsed) } }), label)
+    type: 'button', 'aria-label': 'AI subscription usage', title: model.title,
+    style: { display: 'inline-flex', alignItems: 'center', gap: 5, padding: '0 6px', height: '100%', maxWidth: '100%', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 11, color: TERTIARY, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }
+  },
+    h('span', { style: { width: 7, height: 7, borderRadius: '50%', background: tone(model.topUsed), flexShrink: 0 } }),
+    h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, label))
   if (!Popover || !PopoverTrigger || !PopoverContent) return trigger
 
-  const toggle = (key, on) => {
-    const cur = prefs.subs ? prefs.subs.filter(k => withNumbers.some(p => p.key === k)) : []
-    prefs.setSubs(on ? [...new Set([...cur, key])] : cur.filter(k => k !== key))
+  const pinned = new Set(model.pinnedKeys)
+  const togglePin = (key, on) => {
+    const next = on ? [...new Set([...model.pinnedKeys, key])] : model.pinnedKeys.filter(k => k !== key)
+    prefs.setSubs(next)
   }
+  // Settings list: live and stale providers, plus any pinned one that has no current reading.
+  const listed = [...view.quota, ...[...view.expired, ...view.noQuota].filter(e => pinned.has(e.key))]
+  const quotaSub = e => {
+    if (e.state !== 'live' && e.state !== 'stale') return 'no current reading'
+    const w = worstWindow(e)
+    return Math.round(w.used_percent) + '% ' + String(w.label).toLowerCase()
+  }
+  const data = []
+  if (view.quota.length) data.push(...view.quota.map(e => h(ProviderBlock, { key: e.key, entry: e, compact: true })))
+  else data.push(h('div', { key: 'none', style: S.muted }, sub.subsQ.isLoading && !sub.subsQ.data ? 'Checking subscriptions...' : 'No subscription reports quota right now.'))
+  const cs = cacheShare(today)
+  if (today) data.push(h('div', { key: 'today', style: S.muted }, 'Today ' + fmtNum(today.tokens) + ' tokens' + (cs != null ? ', ' + cs + '% cache reads' : '')))
+  data.push(...view.expired.map(e => h('div', { key: 'x:' + e.key, style: S.faint }, e.name + ': ' + expiredText(e))))
+
+  const checkedClock = fmtClock(sub.liveQ.data && sub.liveQ.data.generated_at, false)
   return h(Popover, { open, onOpenChange: setOpen },
     h(PopoverTrigger, { asChild: true }, trigger),
-    h(PopoverContent, { side: 'top', align: 'end', sideOffset: 8, style: { width: 'min(380px, calc(100vw - 24px))', padding: 14, color: 'var(--ui-text-primary)' } },
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } },
-        h('strong', { style: { flex: 1, fontSize: 14 } }, 'AI usage'),
-        h(Btn, { onClick: () => { setOpen(false); host.navigate(ROUTE) } }, 'Open page')),
-      h('div', { style: { ...S.faint, marginBottom: 6 } }, 'Tick the subscriptions to keep in the status bar'),
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 0 8px', borderBottom: line } },
-        h(Check, { checked: !shown, onChange: on => { if (on) prefs.setSubs(null) }, label: 'Auto', sub: 'tightest quota' }),
-        ...plans.map(p => {
-          const w = worstOf(p)
-          return h(Check, {
-            key: p.key, checked: !!shown && shown.some(x => x.key === p.key), disabled: !w,
-            onChange: on => toggle(p.key, on), label: p.name,
-            sub: w ? Math.round(w.used_percent) + '% ' + String(w.label).toLowerCase() : 'no quota figure'
-          })
-        }),
-        h(Check, { checked: prefs.tokens, onChange: prefs.setTokens, label: 'Tokens today', sub: today ? fmtNum(today.tokens) : '' })),
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 9, maxHeight: 'min(360px, 50vh)', overflowY: 'auto', paddingTop: 10 } },
-        ...withNumbers.map(p => h('div', { key: p.key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontSize: 12, fontWeight: 600 } }, p.name + (p.plan ? ' · ' + p.plan : '')),
-          ...p.windows.filter(w => w.used_percent != null).map((w, i) => h(WindowRow, { key: i, w })))),
-        withNumbers.length === 0 ? h('div', { style: S.muted }, 'No quota numbers yet.') : null,
-        today ? h('div', { style: { borderTop: line, paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 3 } },
-          h('div', { style: { fontSize: 12, fontWeight: 600 } }, 'Tokens'),
-          h('div', { style: S.muted }, 'Today ' + fmtNum(today.tokens) + ' · 7 days ' + fmtNum(usage.periods.d7.tokens) + ' · ' + fmtMoney(usage.periods.d7.cost) + ' est.'),
-          ...(usage.by_source || []).map(x => h('div', { key: x.id, style: S.faint }, x.label + ' ' + fmtNum(x.tokens) + ' in 7 days'))) : null)))
+    h(PopoverContent, {
+      side: 'top', align: 'end', sideOffset: 8,
+      style: { width: 'min(380px, 100vw - 24px)', maxHeight: 'min(560px, calc(100vh - 48px))', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 10, padding: 14, color: TEXT }
+    },
+      h('div', { style: S.popHead },
+        h('strong', { style: { fontSize: 13, flexShrink: 0 } }, 'AI usage'),
+        h('span', { style: { ...S.faint, flex: 1, minWidth: 0 } }, checkedClock ? 'checked ' + checkedClock : ''),
+        h(Button, { variant: 'secondary', size: 'xs', onClick: () => { setOpen(false); host.navigate(ROUTE) } }, 'Open page')),
+      h('div', { style: S.popData }, ...data),
+      h('div', { style: S.popFooter },
+        h('button', {
+          type: 'button', 'aria-expanded': showSettings, 'aria-controls': showSettings ? 'chip-settings-panel' : undefined,
+          onClick: () => setShowSettings(!showSettings),
+          style: S.disclosure
+        },
+          h('span', { 'aria-hidden': 'true', style: S.caret }, showSettings ? '▾' : '▸'),
+          'Status bar settings'),
+        showSettings ? h('div', { id: 'chip-settings-panel', style: S.settings },
+          h(Check, { checked: !model.pinnedKeys.length, onChange: on => { if (on) prefs.setSubs(null) }, label: 'Auto', sub: 'tightest quota' }),
+          ...listed.map(e => h(Check, {
+            key: e.key,
+            checked: pinned.has(e.key),
+            onChange: on => togglePin(e.key, on),
+            label: e.name,
+            sub: quotaSub(e)
+          })),
+          h(Check, { checked: prefs.tokens, onChange: prefs.setTokens, label: 'Tokens today', sub: today ? fmtNum(today.tokens) : '' })) : null)))
 }
 
 // ── Registration ────────────────────────────────────────────────────────────
@@ -618,6 +1151,8 @@ export default {
   defaultEnabled: true,
   register(ctx) {
     apiCtx = ctx
+    const hiddenStored = ctx.storage ? ctx.storage.get(HIDDEN_KEY, []) : []
+    $hidden.set(new Set(Array.isArray(hiddenStored) ? hiddenStored.filter(x => typeof x === 'string') : []))
     const items = [
       { id: 'page', area: ROUTES_AREA, data: { path: ROUTE }, render: () => jsx(Page, {}) },
       { id: 'nav', area: SIDEBAR_NAV_AREA, order: 70, data: { path: ROUTE, label: 'AI Subscriptions', codicon: 'credit-card' } },
