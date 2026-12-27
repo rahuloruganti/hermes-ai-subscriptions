@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_SRC = path.join(HERE, '..', 'desktop', 'plugin.js')
 const APP_NODE_MODULES = process.env.AI_SUBS_APP_NODE_MODULES ||
-  'C:/Users/Rahul/AppData/Local/hermes/hermes-agent/apps/desktop/node_modules'
+  `${process.env.LOCALAPPDATA}/hermes/hermes-agent/apps/desktop/node_modules`
 const RENDER_SKIP = fs.existsSync(APP_NODE_MODULES)
   ? false
   : `app node_modules not found at ${APP_NODE_MODULES} (set AI_SUBS_APP_NODE_MODULES)`
